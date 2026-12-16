@@ -97,5 +97,7 @@ The built-ins have interpreter specializations unavailable to custom types.
 
 Where the CPython headers expose compact integer macros, generated readers take the
 fast path for exact compact ints and fall back to checked conversion otherwise.
+On CPython 3.11, a positive exact int with one digit is read directly only when
+the target type can hold the whole digit. Other values use the Python C API.
 Set `target_compile_definitions(_native PRIVATE PYCPP_PORTABLE_LONG=1)` in
 `cpp/tools/options.cmake` to test the fallback on the same interpreter.

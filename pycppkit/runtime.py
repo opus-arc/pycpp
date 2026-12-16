@@ -112,10 +112,12 @@ def build(pkg, cfg, configure_only=False):
     cmake, ninja = cfg['cmake'], cfg['ninja']
     ext = sysconfig.get_config_var('EXT_SUFFIX')
     module = out / ('_native' + ext)
+    # Homebrew may report opt or Cellar for the same interpreter with -I and -S.
     settings = dict(CMAKE_CXX_COMPILER=cfg['clang'], CMAKE_OSX_SYSROOT=cfg['sdk'],
-                    CMAKE_MAKE_PROGRAM=ninja, PY_INCLUDE=sysconfig.get_path('include'),
+                    CMAKE_MAKE_PROGRAM=ninja, PY_INCLUDE=os.path.realpath(sysconfig.get_path('include')),
                     PY_EXT=ext, BIND_INCLUDE=cfg['bind'], STD=cfg['std'])
-    key = json.dumps([settings, str(pkg), sys.executable, sys.version, digest(tools / 'options.cmake'),
+    key = json.dumps([settings, str(pkg), os.path.realpath(sys.executable), sys.version,
+                      digest(tools / 'options.cmake'),
                       digest(tools / 'CMakeLists.txt'), cfg['generator']], sort_keys=True)
     state = cache / 'configured.json'
     if not (out / 'build.ninja').exists() or not state.exists() or state.read_text() != key:

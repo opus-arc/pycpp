@@ -59,6 +59,7 @@ public:
     std::string repr() const { return "Box()"; }
     std::string echo(const std::string& s) const { return s; }
     std::uint32_t token(std::uint32_t id) const { return id; }
+    short narrow(short x) const { return x; }
     double add(double a, float b, bool enabled) { return enabled ? a+b : 0; }
     void extend(const std::vector<int>& tail) { data.insert(data.end(),tail.begin(),tail.end()); }
     const std::vector<int>& values() const { return data; }
@@ -86,7 +87,12 @@ public:
             with raises(TypeError): a.extend([1,'no'])
             assert len(a)==2
             assert a.echo("中\x00文") == "中\x00文"
-            assert a.token(2**32-1)==2**32-1
+            for x in (0, 1, (1 << sys.int_info.bits_per_digit)-1, 1 << sys.int_info.bits_per_digit, 2**32-1):
+                assert a.token(x)==x
+            for x in (-32768, -1, 0, 1, 32767):
+                assert a.narrow(x)==x
+            for x in (-32769, 32768, 65535, 1 << 65):
+                with raises(OverflowError): a.narrow(x)
             for n in (-1,2**32,2**256):
                 with raises(OverflowError): a.token(n)
             assert a.add(4,0.5,True)==4.5

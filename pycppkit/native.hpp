@@ -30,7 +30,7 @@ inline PyObject* translate(PyObject* key = nullptr) noexcept {
     throw PythonError{};
 }
 
-template<class T> T integer(PyObject* obj) {
+template<class T> [[gnu::always_inline]] inline T integer(PyObject* obj) {
     static_assert(std::is_integral_v<T> && sizeof(T) <= sizeof(long long));
 #if defined(PyUnstable_Long_IsCompact) && defined(PyUnstable_Long_CompactValue) && !defined(PYCPP_PORTABLE_LONG)
     // CPython 3.12+. Use the published inline helpers only where available.
@@ -43,6 +43,13 @@ template<class T> T integer(PyObject* obj) {
         } else if (x >= 0 && static_cast<unsigned long long>(x) <= std::numeric_limits<T>::max()) {
             return static_cast<T>(x);
         }
+    }
+#elif PY_MAJOR_VERSION == 3 && PY_MINOR_VERSION == 11 && defined(PyLong_SHIFT) && !defined(PYCPP_PORTABLE_LONG)
+    // CPython 3.11 has no compact helpers. Read only positive single-digit
+    // values that fit the destination. The digit of zero may be uninitialized.
+    if constexpr (std::numeric_limits<T>::digits >= PyLong_SHIFT) {
+        if (__builtin_expect(PyLong_CheckExact(obj) && Py_SIZE(obj) == 1, 1))
+            return static_cast<T>(reinterpret_cast<PyLongObject*>(obj)->ob_digit[0]);
     }
 #endif
     if constexpr (std::is_signed_v<T>) {

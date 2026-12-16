@@ -32,6 +32,17 @@ class Cooperation(unittest.TestCase):
                                    f'int Counter::add(int n) {{ return value += {step} * n; }}\n')
         return pkg
 
+    def test_same_interpreter_via_symlink(self):
+        pkg = self.counter()
+        alias = self.root/'python-alias'
+        alias.symlink_to(sys.executable)
+        log = pkg/'tools/cache/events.jsonl'
+        start = len(log.read_text().splitlines())
+        for exe in (alias, sys.executable):
+            self.call(str(exe), '-BS', '-c', 'import cpp; assert cpp.Counter().add(2)==2')
+        events = [json.loads(line)['event'] for line in log.read_text().splitlines()[start:]]
+        self.assertEqual(events, ['generate', 'build'])
+
     def test_concurrent_first_import_and_sync(self):
         pkg = self.counter()
         log = pkg/'tools/cache/events.jsonl'

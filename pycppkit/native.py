@@ -58,7 +58,11 @@ class Method:
         return f'    def {name or self.name}(self{params}, /) -> {self.hint}: ...'
 
     def unpack(self, items):
-        return ', '.join(f'detail::from<{kind}>({item})' for (_, kind, _), item in zip(self.args, items))
+        # Avoid an out-of-line forwarding call on scalar indices in Apple Clang.
+        def argument(kind, item):
+            convert = 'integer' if kind in INTEGERS else 'from'
+            return f'detail::{convert}<{kind}>({item})'
+        return ', '.join(argument(kind, item) for (_, kind, _), item in zip(self.args, items))
 
     def wrapper(self):
         count = len(self.args)

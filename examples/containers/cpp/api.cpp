@@ -5,7 +5,7 @@
 
 void Dict::grow() {
     // Reduce early rehashes, then switch to doubling to limit peak memory.
-    const unsigned step = table.size() < (32 * 1024) / sizeof(Slot) ? 2u : 1u;
+    const unsigned step = table.size() < (1024 * 1024) / sizeof(Slot) ? 2u : 1u;
     if (table.size() > (table.max_size() >> step))
         throw std::length_error("dictionary capacity exceeded");
     const unsigned next_shift = table.empty() ? 60u : shift - step;

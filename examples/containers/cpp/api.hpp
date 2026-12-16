@@ -16,10 +16,13 @@ class List {
     List& operator=(const List&) = delete;
 
     std::size_t checked(std::ptrdiff_t index) const {
-        if (index < 0) index += static_cast<std::ptrdiff_t>(count);
         auto pos = static_cast<std::size_t>(index);
-        if (pos >= count) throw std::out_of_range("list index out of range");
-        return pos;
+        if (pos < count) return pos;
+        if (index < 0) {
+            pos = static_cast<std::size_t>(index + static_cast<std::ptrdiff_t>(count));
+            if (pos < count) return pos;
+        }
+        throw std::out_of_range("list index out of range");
     }
 
 public:

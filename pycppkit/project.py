@@ -63,6 +63,7 @@ BRIDGE = {
     '.gitignore': IGNORE,
     '.clangd': 'CompileFlags:\n  CompilationDatabase: tools/cache/build\n',
 }
+RUNTIME_120 = '9f46810967b2050cdb8d94f18b30f01a176823ba154c79d699a82d9174574494'
 RUNTIME_110 = '7b57b7000488e22791bc5730bae7de8195571a528ad6ee88b3012cd43bcf28aa'
 OLD_RUNTIME = 'bdd8afcb90d5ca48530afd962cfa46126c1532ad955084862258a756f7ac5dfc'
 OLD_CMAKE = '7ff3e0933762b31c9b0422ab91388cc9e318b7c802a9e8a5cc59935849e6b8a4'
@@ -98,7 +99,7 @@ def managed_file(path):
     return path.is_file() and not path.is_symlink() and (
         digest(path) == digest(template(path.name))
         or (path.name == 'CMakeLists.txt' and digest(path) == OLD_CMAKE)
-        or (path.name == 'runtime.py' and digest(path) in (OLD_RUNTIME, RUNTIME_110)))
+        or (path.name == 'runtime.py' and digest(path) in (OLD_RUNTIME, RUNTIME_110, RUNTIME_120)))
 
 
 def read_json(path):
