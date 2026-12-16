@@ -6,7 +6,9 @@ Keep a backup of hand-written sources. The package's sharing rules still ignore 
 
 ## Free functions
 
-Declare global functions in `api.hpp` or `api_*.hpp`. Supply a single implementation
+In a named 1.4 package, declare global functions and classes directly in
+`pycpp-bridge.hpp` or in local headers it includes directly. Classic packages
+use `api.hpp` or `api_*.hpp`. Supply a single implementation
 in a .cpp file or an inline definition in the public header. Use named parameters
 and one public declaration per name. Overloads, templates, variadic functions,
 consteval functions and non-inline header definitions are outside this interface.
@@ -62,6 +64,9 @@ objects are outside this subset. Keep helpers private. Use a non-throwing destru
 An invalid declaration fails generation with a source location where possible.
 C++ constraints that require template instantiation can fail at compile time.
 A failed build blocks importing an obsolete binary. Restart persistent consoles after changes.
+
+In a named package use `#include "_pycpp/pycpp.hpp"` for the optional `pycpp::Int`
+type. Custom build options belong in `_pycpp/options.cmake`.
 
 ## Choose storage for the workload
 

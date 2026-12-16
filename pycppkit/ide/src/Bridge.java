@@ -17,10 +17,17 @@ import kotlin.coroutines.Continuation;
 
 // C++ subset of the LSP4IJ Clangd template, gated by package and project trust.
 public final class Bridge implements LanguageServerFactory, DocumentMatcher, ProjectActivity, FileEditorManagerListener {
+    static Path tools(Path pkg) {
+        Path bridge = pkg.resolve("_pycpp");
+        return Files.isRegularFile(bridge.resolve("pycpp.json"), LinkOption.NOFOLLOW_LINKS)
+            ? bridge : pkg.resolve("tools");
+    }
+
     static boolean enabled(Path pkg) {
-        return !Files.isSymbolicLink(pkg) && !Files.isSymbolicLink(pkg.resolve("tools"))
+        Path tools = tools(pkg);
+        return !Files.isSymbolicLink(pkg) && !Files.isSymbolicLink(tools)
             && Files.isRegularFile(pkg.resolve("__init__.py"), LinkOption.NOFOLLOW_LINKS)
-            && Files.isRegularFile(pkg.resolve("tools/pycpp.json"), LinkOption.NOFOLLOW_LINKS);
+            && Files.isRegularFile(tools.resolve("pycpp.json"), LinkOption.NOFOLLOW_LINKS);
     }
 
     // Walk only the opened file's parents. Use VFS markers for project-tree icons.
@@ -30,7 +37,8 @@ public final class Bridge implements LanguageServerFactory, DocumentMatcher, Pro
         VirtualFile child = f;
         for (var dir = f.getParent(); dir != null && !dir.getPath().equals(base); dir = dir.getParent()) {
             if (dir.is(com.intellij.openapi.vfs.VFileProperty.SYMLINK)) return null;
-            var tools = dir.findChild("tools");
+            var tools = dir.findChild("_pycpp");
+            if (tools == null || tools.findChild("pycpp.json") == null) tools = dir.findChild("tools");
             if (tools != null && tools.findChild("pycpp.json") != null && dir.findChild("__init__.py") != null) {
                 return child.equals(tools) ? null : dir.toNioPath();
             }

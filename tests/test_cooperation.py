@@ -25,7 +25,7 @@ class Cooperation(unittest.TestCase):
         return p.stdout + p.stderr
 
     def counter(self, folder='.', step=1):
-        self.call(CLI, 'init', folder, '--no-ide', '--python', sys.executable)
+        self.call(CLI, 'init', folder, '--package', 'cpp', '--no-ide', '--python', sys.executable)
         pkg = self.root/folder/'cpp'
         (pkg/'api.hpp').write_text('class Counter { int value = 0; public: int add(int n); };\n')
         (pkg/'api.cpp').write_text('#include "api.hpp"\n'

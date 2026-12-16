@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 from .project import OWNER, build_output, check_paths, lock_for_clear, read_json, template, validate_init
-from .runtime import write
+from .runtime import BRIDGE_HEADER, tools_dir, write
 
 
 def project_root(cwd):
@@ -52,10 +52,38 @@ def destination(root, path, name):
     if (pkg/'.git').exists() or (pkg/'.idea').is_dir():
         raise ValueError(f'Destination is a separate project: {pkg}')
     for parent in pkg.relative_to(root).parents:
-        if parent != Path('.') and (root/parent/'tools/cache/owner.json').is_file():
+        if parent != Path('.') and (tools_dir(root/parent)/'cache/owner.json').is_file():
             raise ValueError('Do not nest a PyCpp package inside another one.')
     check_paths(pkg)
     return pkg
+
+
+def initialization(root, opts):
+    """Named packages use a bridge. No argument and --package keep the classic CLI."""
+    arg, parent, name = opts.path, opts.parent, opts.package
+    if parent is not None:
+        if not arg or not arg.isidentifier() or keyword.iskeyword(arg) or name:
+            raise ValueError('Use pycpp init NAME PARENT with a Python package name.')
+        pkg = destination(root, Path(parent)/arg, arg)
+    elif not arg or name or arg == '.':
+        pkg = destination(root, arg or '.', name or 'cpp')
+        return pkg, tools_dir(pkg).name == '_pycpp'
+    else:
+        leaf = Path(arg).name
+        if not leaf.isidentifier() or keyword.iskeyword(leaf):
+            raise ValueError('Use a Python name. For a parent directory use pycpp init NAME PARENT.')
+        pkg = destination(root, arg, leaf)
+        if not (pkg/BRIDGE_HEADER).exists() and tools_dir(pkg).name != '_pycpp':
+            # Re-running a 1.3 init should not put a second package around folder/cpp.
+            if (pkg/'cpp/tools/cache/owner.json').is_file() or (opts.adopt and (pkg/'cpp/api.hpp').is_file()):
+                return destination(root, arg, 'cpp'), False
+            if leaf == 'cpp' and Path(arg).parent != Path('.'):
+                return pkg, False
+    if pkg.name == '_pycpp':
+        raise ValueError('_pycpp is reserved for generated files.')
+    if (pkg/'tools/cache/owner.json').exists():
+        return pkg, False
+    return pkg, True
 
 
 def index_dir(root):
@@ -99,7 +127,7 @@ def registered(root):
             if not rel.name.isidentifier() or rel.is_absolute() or '..' in rel.parts or len(rel.parts) < 2:
                 continue
             pkg = root/rel
-            if record_path(root, pkg) == entry and (pkg/'tools/cache/owner.json').is_file():
+            if record_path(root, pkg) == entry and (tools_dir(pkg)/'cache/owner.json').is_file():
                 yield pkg
 
 
@@ -107,7 +135,7 @@ def managed_packages(root):
     candidates = set(registered(root))
     candidates.update(d for d in root.iterdir() if d.name.isidentifier() and d.is_dir() and not d.is_symlink())
     for pkg in sorted(candidates):
-        if read_json(pkg/'tools/cache/owner.json').get('owner') != OWNER:
+        if read_json(tools_dir(pkg)/'cache/owner.json').get('owner') != OWNER:
             continue
         try:
             destination(root, pkg, pkg.name)
@@ -119,8 +147,8 @@ def managed_packages(root):
 def list_packages(root):
     packages = list(managed_packages(root))
     for pkg in packages:
-        state = "enabled" if (pkg/'tools/pycpp.json').is_file() else "disabled"
-        print(f'{pkg.relative_to(root)}  [{state}]  {import_hint(root, pkg)}')
+        state = "enabled" if (tools_dir(pkg)/'pycpp.json').is_file() else "disabled"
+        print(f'{pkg.relative_to(root)}  [{state}]  name={pkg.name}  {import_hint(root, pkg)}')
     if not packages:
         print("No managed PyCpp packages.")
 
@@ -132,8 +160,19 @@ def locate(root, name, path=None):
             leaf = Path(path).name
             if leaf.isidentifier() and not keyword.iskeyword(leaf):
                 exact = destination(root, path, leaf)
-                if read_json(exact/'tools/cache/owner.json').get('owner') == OWNER:
+                if read_json(tools_dir(exact)/'cache/owner.json').get('owner') == OWNER:
                     return exact
+                if Path(path) == Path(leaf) and Path.cwd() == root:
+                    # Keep legacy folder/cpp addressable; a moved name is also
+                    # sufficient when it selects exactly one managed package.
+                    classic = destination(root, path, 'cpp')
+                    if read_json(tools_dir(classic)/'cache/owner.json').get('owner') == OWNER:
+                        return classic
+                    found = [p for p in managed_packages(root) if p.name == leaf]
+                    if len(found) == 1:
+                        return found[0]
+                    if len(found) > 1:
+                        raise ValueError('Multiple packages with that name. Choose the full path from pycpp ls.')
         return destination(root, path or '.', name or 'cpp')
     candidates = [pkg for pkg in managed_packages(root) if not name or pkg.name == name]
     if len(candidates) > 1:
@@ -166,8 +205,9 @@ def rename_exclusive(src, target):
 def move(root, src, target, opts):
     if not src.is_dir() or validate_init(src, False) != 'update':
         raise ValueError(f'No development package at {src}. Use pycpp ls, then pycpp move SOURCE DESTINATION.')
-    cache = src/'tools/cache'
-    if read_json(cache/'owner.json').get('owner') != OWNER or not (src/'tools/pycpp.json').is_file():
+    tools = tools_dir(src)
+    cache = tools/'cache'
+    if read_json(cache/'owner.json').get('owner') != OWNER or not (tools/'pycpp.json').is_file():
         raise ValueError('Run pycpp init on the source package first.')
     if src == target:
         print(f'Already at {src}')
@@ -212,11 +252,11 @@ def move(root, src, target, opts):
             # This process already holds the package lock, so call build directly.
             subprocess.run([py, '-I', '-c',
                             'import json,runpy,sys; from pathlib import Path; '
-                            'p=Path(sys.argv[1]); t=p/"tools"; '
+                            'p=Path(sys.argv[1]); t=p/sys.argv[2]; '
                             'runpy.run_path(str(t/"runtime.py"))["build"]('
-                            'p,json.loads((t/"pycpp.json").read_text()),True)', str(target)], check=True)
+                            'p,json.loads((t/"pycpp.json").read_text()),True)', str(target), tools.name], check=True)
             # Migrate the verified 1.1 loader so moved packages can coexist in one process.
-            write(target/'tools/runtime.py', template('runtime.py').read_bytes())
+            write(target/tools.name/'runtime.py', template('runtime.py').read_bytes())
             remember(root, target)
             forget(root, src)
         except BaseException:

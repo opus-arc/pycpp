@@ -6,7 +6,15 @@ get_filename_component(pkg "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 # Ninja checks this list before building, even on a direct ninja invocation.
 file(GLOB_RECURSE sources RELATIVE "${pkg}" CONFIGURE_DEPENDS
     "${pkg}/*.cpp" "${pkg}/*.cc" "${pkg}/*.cxx")
-list(FILTER sources EXCLUDE REGEX "^(tools/)|(^|/)[.]|(^|/)__pycache__/")
+get_filename_component(private_dir "${CMAKE_CURRENT_SOURCE_DIR}" NAME)
+list(FILTER sources EXCLUDE REGEX "^${private_dir}/|(^|/)[.]|(^|/)__pycache__/")
+if(private_dir STREQUAL "_pycpp")
+    # Removing the bridge detaches the entire target, including units that include it.
+    file(GLOB bridge CONFIGURE_DEPENDS "${pkg}/pycpp-bridge.hpp")
+    if(NOT bridge)
+        set(sources "")
+    endif()
+endif()
 list(TRANSFORM sources PREPEND "${pkg}/")
 add_library(_native MODULE ${sources} cache/bindings.cpp)
 target_include_directories(_native PRIVATE "${pkg}" "${PY_INCLUDE}" "${BIND_INCLUDE}")

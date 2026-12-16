@@ -7,12 +7,64 @@ Write ordinary C++ functions and classes in a Python project. Import them from P
 ```sh
 brew install opus-arc/tap/pycpp
 cd /path/to/your/python-project
-pycpp init
+pycpp init example
 ```
 
 Use a trusted project with your usual Python environment active. PyCpp uses a private Homebrew environment for generation. It does not install Python dependencies into your project. The first init installs the PyCharm integration for your account. Restart PyCharm once if it is already running. If you use a custom location, set `PYCPP_PYCHARM` to the path of PyCharm.app and optionally `PYCPP_PLUGINS` to the IDE plugins directory. Use `pycpp init --no-ide` for terminal-only development.
 
-The starter files are immediately usable.
+## Named packages in 1.4
+
+Run `pycpp init example` to create the Python package `example`. Edit the
+generated `example/pycpp-bridge.hpp` and create your own headers beside it
+or in subfolders. No binding declarations or file list in CMake are needed.
+
+```cpp
+// example/pycpp-bridge.hpp
+#pragma once
+#include "src/node.hpp"
+#include "math.hpp"
+```
+
+```cpp
+// example/src/node.hpp
+#pragma once
+class Node {
+    int value_ = 0;
+public:
+    int add(int n) { return value_ += n; }
+};
+```
+
+```cpp
+// example/math.hpp
+#pragma once
+inline double lerp(double a, double b, double t = 0.5) {
+    return a + (b - a) * t;
+}
+```
+
+```python
+import example
+
+node = example.Node()
+assert node.add(3) == 3
+assert example.lerp(2, 6) == 4.0
+```
+
+- The bridge itself and the package headers it directly includes form the Python interface. Include each public header explicitly. Indirect includes stay private. Use normal C++ include guards or `#pragma once`.
+- Organize implementation files anywhere inside the package. CMake picks up every `.cpp`, `.cc` and `.cxx` at the next import, even for private code. Include headers only. Keep unrelated targets and standalone tests outside the package.
+- Deleting the bridge gives an empty API and detaches implementation files from the build. Recreate it to resume. In contrast, a missing included header or a syntax error keeps the last good signatures and blocks a stale import. Fix the reported line and use a fresh process.
+- The project view groups generated files under `_pycpp/`. Three small files remain on disk at package level. Python uses `__init__.py` to re-export the API, clangd finds the compilation database through `.clangd`, and Git uses `.gitignore` for sharing. The plugin filters generated entries in the PyCharm project tree. Stubs stay indexed.
+- Run `pycpp init example` again to refresh an existing package. A source directory with its own bridge can be adopted directly. For an existing C++ directory without a bridge, use `pycpp init example --adopt` and fill in the new bridge. Existing Python entry points and unknown tool directories are protected.
+
+## Classic packages
+
+Use `pycpp init` with no arguments for the original `cpp/api.hpp` starter.
+Old projects keep their existing layout. For a **new** `folder/cpp` in the
+classic layout use `pycpp init folder --package cpp` or `pycpp init folder/cpp`.
+A single new name such as `pycpp init example` now creates `example/` directly.
+
+
 
 ```cpp
 // cpp/api.hpp
@@ -38,7 +90,7 @@ assert cpp.lerp(2, 6, 0.25) == 3.0
 
 ## Native functions and inline definitions in 1.3.1
 
-After upgrading, run `pycpp init` in the project once per managed package.
+After upgrading, refresh each managed package with its original init command.
 Use the same path you used to create each package. Existing .cpp implementations
 keep working. You can also add this directly to `cpp/api.hpp`.
 
@@ -103,43 +155,53 @@ python benchmarks/verify.py --strict --json /tmp/pycpp-results.json
 
 ## Several packages in one project
 
-Use the project root as your working directory. A path names the folder that should contain the package. A final component matching the package name is accepted too. These commands create two independent packages.
+From the project root, give the package name first and an optional parent
+directory second. Both packages below are independent.
 
 ```sh
-pycpp init piano
-pycpp init audio/cpp
+pycpp init example
+pycpp init mix audio
 pycpp ls
 ```
-
-Each package has its own public headers, generated types, tools and incremental build. PyCharm shows blue C++ and purple header icons for managed files. For a script at the root, give the two Python packages different local names.
 
 ```python
-from piano import cpp as pitch
-from audio import cpp as mix
-
-print(pitch.lerp(2, 6), mix.lerp(10, 20))
+import example
+from audio import mix
 ```
 
-When running a script directly beside a cpp folder, use the ordinary local import. When importing from the root, choose parent directory names that are valid Python identifiers and avoid names that shadow installed modules. The CLI makes no global changes to Python's search path. Use a fresh Python process after moving a package.
+Use `pycpp init example "./audio"` to put a new package directly at
+`audio/example`. Choose parent names that are valid Python identifiers for
+imports from the project root. For a script beside that package, use
+`import example`. PyCpp makes no global changes to Python's search path.
 
 ```sh
-pycpp move audio/cpp effects --dry-run
-pycpp move audio/cpp effects
+pycpp move example effects --dry-run
+pycpp move example effects
 pycpp ls
-pycpp pack effects/cpp
-pycpp clear piano/cpp --dry-run
+pycpp pack effects/example
+pycpp clear audio/mix --dry-run
 ```
 
-The move places the whole package at `effects/cpp`. Update imports yourself. An existing destination, another project boundary, a symlink in the path or a busy build stops the move. Renames stay on one filesystem. The command refreshes the compilation database using the previous interpreter. Supply `--python` to select another one. Use a dot for the project root. The one-argument move selects the sole package. If several packages exist, use the relative source path from the listing. The same paths work with pack, sync, disable and clear. The package name is preserved.
+The package name stays `example`. Its path changes to `effects/example` and
+a script at the root now uses `from effects import example`. Update imports
+yourself and start a new Python process. A path from `ls` selects a specific
+package for move, pack, sync, disable or clear. A unique short name also
+works. The one-argument move selects the sole package.
+
+An existing destination, another project boundary, a symlink in the path
+or a busy build stops the move. Renames stay on one filesystem. The command
+refreshes the compilation database using the previous interpreter. Supply
+`--python` to select another one. Use a dot for the project root.
+
 
 You can also enter a subdirectory and run init there. The nearest PyCharm project or Git working tree defines the boundary, with pyproject.toml and the current directory as fallbacks. Nested locations are remembered under ~/Library/Application Support/PyCpp/projects on this Mac. The list reads these records and top-level packages without a recursive project scan. After a manual directory rename or a project transfer, run init at the new location to register the development files again. A binary-only checkout needs no init.
 
 ## Daily use
 
-- Edit `api.hpp` or additional top-level `api_*.hpp` public headers. Put implementation code in any .cpp, .cc or .cxx under the package. CMake picks up new sources on the next build. The tools directory, dot paths and Python bytecode directories are reserved.
-- In a trusted PyCharm project, editing a public header or a tracked local include triggers an 800 ms debounce. The plugin saves just that document, refreshes the stub and generates bindings without compiling. It leaves global save settings and keymaps alone. On a header error it keeps the last usable stub. Look in the IDE status bar and `cpp/tools/cache/error.txt`.
+- Edit `pycpp-bridge.hpp` and the headers it includes. Classic packages use `api.hpp` and top-level `api_*.hpp`. Put implementation code in any .cpp, .cc or .cxx under the package. CMake picks up new sources on the next build. The generated directory, dot paths and Python bytecode directories are reserved.
+- In a trusted PyCharm project, editing a public header or a tracked local include triggers an 800 ms debounce. The plugin saves just that document, refreshes the stub and generates bindings without compiling. It leaves global save settings and keymaps alone. On a header error it keeps the last usable stub. Look in the IDE status bar and `example/_pycpp/cache/error.txt` (classic `cpp/tools/cache/error.txt`).
 - Run, Debug and test as usual. The first import in each Python process checks for changes and builds if needed. An invalid interface or failed build stops the import. Restart long-lived Python consoles or kernels after edits. Debugging covers Python.
-- Keep `api.hpp` even when it contains zero declarations. Global, non-overloaded functions with named arguments are supported. Use scalar types, std::string and common std::vector types with simple literal defaults. For classes see [native bindings](NATIVE.md). Keep implementation templates, namespaces, pointers and conditional APIs private. The header validator uses the package directory, selected C++ standard and Apple SDK. Extra CMake options for the implementation can go in `cpp/tools/options.cmake` on target `_native`.
+- In classic mode, keep `api.hpp` even when it contains zero declarations. Global, non-overloaded functions with named arguments are supported. Use scalar types, std::string and common std::vector types with simple literal defaults. For classes see [native bindings](NATIVE.md). Keep implementation templates, namespaces, pointers and conditional APIs private. The header validator uses the package directory, selected C++ standard and Apple SDK. Extra CMake options for the implementation can go in `example/_pycpp/options.cmake` (classic `cpp/tools/options.cmake`) on target `_native`.
 - Use `pycpp init --package native_cpp` for a name collision. Select that package later by its full path or the same `--package` option. Use `--std 17` to select C++17 instead of C++20, or `--python /path/to/python` to set the initial compilation database. Runtime builds use the importing interpreter.
 
 ## Share with Python-only collaborators
@@ -149,18 +211,20 @@ You can also enter a subdirectory and run init there. The nearest PyCharm projec
 A successful local import publishes a native extension in the package. Before a commit, run your program or use the optional preflight.
 
 ```sh
-pycpp pack
-git status --short --untracked-files=all -- cpp/
+pycpp pack example
+git status --short --untracked-files=all -- example/
 ```
 
 The package-local .gitignore admits only the following files for a typical Python 3.11 project.
 
 ```text
-cpp/
+example/
 ├── .gitignore
 ├── __init__.py
-├── __init__.pyi
-└── _native.cpython-311-darwin.so
+└── _pycpp/
+    ├── __init__.py
+    ├── __init__.pyi
+    └── _native.cpython-311-darwin.so
 ```
 
 The Python entry point loads a matching native library directly in a clean checkout. Recipients need a compatible Python, OS, CPU and any external libraries you linked. They do not need Homebrew, a compiler, PyCharm or PyCpp for the standard example. Only import trusted binaries. See the [CPython extension documentation](https://docs.python.org/3/c-api/extension-modules.html) and [ABI compatibility](https://docs.python.org/3/c-api/stable.html).
@@ -168,7 +232,7 @@ The Python entry point loads a matching native library directly in a clean check
 For multiple CPython minor versions on Apple Silicon, run a single command with the installed interpreters. Repeat this after changes to shared C++ code. Updates retire stale managed builds for other versions. Review additions and deletions together.
 
 ```sh
-pycpp pack --python /path/to/python3.11 --python /path/to/python3.14
+pycpp pack example --python /path/to/python3.11 --python /path/to/python3.14
 ```
 
 A source edit alone does not rebuild binaries. Do not commit after failed builds or before the new code runs. The tool never stages files, rewrites the Git index, commits or pushes. [Git ignore rules](https://git-scm.com/docs/gitignore) do not hide already tracked files. Init warns and pack reports a failure if private paths remain visible. Check parent ignore rules if the entire package is hidden.
@@ -178,13 +242,13 @@ A source edit alone does not rebuild binaries. Do not commit after failed builds
 From the directory in which you ran init, preview the paths or clear immediately.
 
 ```sh
-pycpp clear --dry-run
-pycpp clear
+pycpp clear example --dry-run
+pycpp clear example
 ```
 
-Clear removes recognized bridge files, compiled output and generated caches. It deletes the untouched starter pair only when it can identify both original files. Edit either file to keep the pair or use `pycpp clear --keep-sources`. Added sources, custom options, unrecognized files and edited scaffolding are retained. The command leaves global tools, IDE plugins and other projects alone. It removes the package ignore rules it owns, so check Git status afterward.
+Clear removes recognized bridge files, compiled output and generated caches. It retains adopted or edited bridge headers. It removes an untouched starter bridge only when the original identity and content match. In classic mode it deletes the untouched starter pair only when it can identify both original files. Edit either file to keep the pair or use `pycpp clear --keep-sources`. Added sources, custom options, unrecognized files and edited scaffolding are retained. The command leaves global tools, IDE plugins and other projects alone. It removes the package ignore rules it owns, so check Git status afterward.
 
-Use `pycpp disable` to pause instead of removing the setup. Run `pycpp init` again to resume. After clearing, use `pycpp init --adopt` on an existing source directory containing api.hpp and no conflicting tools or Python entry points.
+Use `pycpp disable example` to pause and `pycpp init example` to resume. For a classic package after clearing, use `pycpp init --adopt` on an existing source directory containing api.hpp and no conflicting tools or Python entry points.
 
 ## Requirements and development
 

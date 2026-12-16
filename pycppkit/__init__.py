@@ -10,11 +10,11 @@ import shutil
 import subprocess
 import sys
 
-from .project import ENTRY, clear, check_paths, install_files, matches, validate_init
-from .runtime import digest, prepare
-from .locations import destination, forget, import_hint, list_packages, locate, move, project_root, remember
+from .project import ENTRY, PUBLIC_ENTRY, clear, check_paths, install_files, matches, validate_init
+from .runtime import digest, outputs, prepare, tools_dir
+from .locations import destination, forget, import_hint, initialization, list_packages, locate, move, project_root, remember
 
-VERSION = '1.3.1'
+VERSION = '1.4.0'
 
 
 def output(*cmd):
@@ -39,13 +39,13 @@ def brew_tool(name):
     return shutil.which(name)
 
 
-def init(root, pkg, opts):
-    kind = validate_init(pkg, opts.adopt)
+def init(root, pkg, opts, bridge=False):
+    kind = validate_init(pkg, opts.adopt, bridge)
     import pybind11
     sdk = output('/usr/bin/xcrun', '--show-sdk-path')
     clang = output('/usr/bin/xcrun', '-f', 'clang++')
     lib = Path(clang).parents[1]/'lib/libclang.dylib'
-    config = pkg/'tools/pycpp.json'
+    config = pkg/('_pycpp' if bridge else 'tools')/'pycpp.json'
     old = json.loads(config.read_text()) if config.exists() else {}
     std = opts.std or old.get('std', '20')
     cmake, ninja = brew_tool('cmake'), brew_tool('ninja')
@@ -68,9 +68,9 @@ def init(root, pkg, opts):
         from .pycharm import setup
         setup()
     pkg.parent.mkdir(parents=True, exist_ok=True)
-    install_files(pkg, kind, cfg)
+    install_files(pkg, kind, cfg, bridge)
     remember(root, pkg)
-    subprocess.run([py, '-I', str(pkg/'tools/runtime.py')], check=True)
+    subprocess.run([py, '-I', str(tools_dir(pkg)/'runtime.py')], check=True)
     print(f'{pkg} ready · C++{std} · {import_hint(root, pkg)} · {py}')
     check_git(pkg, strict=False)
     print('Back up local C++ sources separately. Run or use pycpp pack before sharing.')
@@ -86,8 +86,10 @@ def check_git(pkg, strict):
     paths = output('git', '-C', str(pkg.parent), 'ls-files', '-z', '--cached', '--others', '--exclude-standard',
                    '--', pkg.name + '/').split('\0')
     visible = {p[len(pkg.name)+1:] for p in paths if p}
-    public = {'.gitignore', '__init__.py', '__init__.pyi'}
-    public.update(p.name for p in pkg.glob('_native.cpython-*-darwin.so')
+    out_dir = outputs(pkg)
+    public = {'.gitignore', '__init__.py'}
+    public.update(str((out_dir/name).relative_to(pkg)) for name in ('__init__.py', '__init__.pyi'))
+    public.update(str(p.relative_to(pkg)) for p in out_dir.glob('_native.cpython-*-darwin.so')
                   if re.fullmatch(r'_native\.cpython-3\d+t?-darwin\.so', p.name))
     # A prior ABI can have been retired by this build but remain in the index until git add -A.
     visible = {n for n in visible if (pkg/n).exists() or (pkg/n).is_symlink()}
@@ -104,21 +106,22 @@ def check_git(pkg, strict):
 
 
 def pack(pkg, interpreters):
-    if not matches(pkg/'__init__.py', ENTRY) or not (pkg/'tools/pycpp.json').is_file():
+    out_dir = outputs(pkg)
+    if not matches(pkg/'__init__.py', ENTRY if out_dir == pkg else PUBLIC_ENTRY) or not (tools_dir(pkg)/'pycpp.json').is_file():
         raise ValueError('Run pycpp init in your source checkout first.')
     for py in interpreters or [shutil.which('python') or shutil.which('python3') or sys.executable]:
         subprocess.run([py, '-I', '-c',
                         'import sys,importlib; sys.path.insert(0,sys.argv[2]); '
                         'importlib.import_module(sys.argv[1])', pkg.name, str(pkg.parent)], check=True)
     check_git(pkg, strict=True)
-    files = json.loads((pkg/'tools/cache/exports.json').read_text())['files']
-    for module in pkg.glob('_native.cpython-*-darwin.so'):
+    files = json.loads((tools_dir(pkg)/'cache/exports.json').read_text())['files']
+    for module in out_dir.glob('_native.cpython-*-darwin.so'):
         if module.is_symlink() or not module.is_file() or files.get(module.name) != digest(module):
             raise ValueError(f'Unverified extension {module}. Move it aside before sharing.')
     for name, sha in sorted(files.items()):
-        if not re.fullmatch(r'_native\.cpython-3\d+t?-darwin\.so', name) or digest(pkg/name) != sha:
+        if not re.fullmatch(r'_native\.cpython-3\d+t?-darwin\.so', name) or digest(out_dir/name) != sha:
             raise ValueError('Exported builds changed or missing. Rebuild all required interpreters.')
-        print(f'{pkg/name}  sha256={sha}')
+        print(f'{out_dir/name}  sha256={sha}')
 
 
 def main():
@@ -130,12 +133,15 @@ def main():
             ('init', 'create or refresh the project and set up PyCharm'),
             ('move', 'move a development package inside this project'),
             ('pack', 'build and check import-only files for teammates'),
-            ('clear', 'remove the bridge and untouched starter pair, preserve your sources'),
+            ('clear', 'remove generated files and untouched starters, preserve your sources'),
             ('disable', 'pause generation and import without removing the bridge'),
             ('sync', 'refresh bindings and stubs without compiling')):
         parser = commands.add_parser(action, help=description)
-        parser.add_argument('--package', help='Python package name (default: cpp)')
-        if action == 'move':
+        parser.add_argument('--package', help='select a package by name, or create a classic package with init')
+        if action == 'init':
+            parser.add_argument('path', nargs='?', metavar='NAME', help='create an importable package, or refresh its path')
+            parser.add_argument('parent', nargs='?', metavar='PARENT', help='create PARENT/NAME inside this project')
+        elif action == 'move':
             parser.add_argument('path', nargs='?', metavar='SOURCE', help='source folder or package path')
             parser.add_argument('destination', metavar='DESTINATION', help='target folder or package path')
         else:
@@ -147,7 +153,7 @@ def main():
             parser.add_argument('--dry-run', action='store_true', help='preview without changing files')
         if action == 'init':
             parser.add_argument('--std', choices=('17', '20'))
-            parser.add_argument('--adopt', action='store_true', help='use an existing source directory with api.hpp')
+            parser.add_argument('--adopt', action='store_true', help='adopt a source folder or classic api.hpp package')
         if action == 'pack':
             parser.add_argument('--python', action='append', help='target CPython (repeat for additional ABIs)')
         if action == 'clear':
@@ -160,12 +166,12 @@ def main():
         if opts.package is not None and (not opts.package.isidentifier() or keyword.iskeyword(opts.package)):
             cli.error('package must be a Python identifier')
         if opts.action == 'init':
-            pkg = destination(root, opts.path or '.', opts.package or 'cpp')
+            pkg, bridge = initialization(root, opts)
         else:
             pkg = locate(root, opts.package, opts.path)
         check_paths(pkg)
         if opts.action == 'init':
-            init(root, pkg, opts)
+            init(root, pkg, opts, bridge)
         elif opts.action == 'move':
             target = destination(root, opts.destination, pkg.name)
             move(root, pkg, target, opts)
@@ -178,9 +184,10 @@ def main():
             if not opts.dry_run:
                 forget(root, pkg)
         elif opts.action == 'disable':
-            if not matches(pkg/'__init__.py', ENTRY) or not (pkg/'tools/runtime.py').is_file():
+            entry = ENTRY if outputs(pkg) == pkg else PUBLIC_ENTRY
+            if not matches(pkg/'__init__.py', entry) or not (tools_dir(pkg)/'runtime.py').is_file():
                 cli.error('not a pycpp package')
-            (pkg/'tools/pycpp.json').unlink(missing_ok=True)
+            (tools_dir(pkg)/'pycpp.json').unlink(missing_ok=True)
             print(f'Disabled {pkg}. Sources kept. Re-enable with pycpp init.')
         else:
             prepare(pkg, 'sync')

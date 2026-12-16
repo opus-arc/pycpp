@@ -140,7 +140,7 @@ class Project(unittest.TestCase):
     def test_two_packages_move_and_share(self):
         self.call('git', 'init', '-q')
         (self.root/'.idea').mkdir()
-        self.init('left')
+        self.init('left', '--package', 'cpp')
         self.init('right/cpp')
         left = self.root/'left/cpp'
         right = self.root/'right/cpp'

@@ -2,7 +2,7 @@
   <id>dev.opusarc.pycpp</id>
   <name>PyCpp for PyCharm</name>
   <vendor>Opus Arc</vendor>
-  <version>1.3.1</version>
+  <version>1.4.0</version>
   <idea-version since-build="BUILD_BRANCH" until-build="BUILD_BRANCH.*"/>
   <depends>com.intellij.modules.platform</depends>
   <depends>com.redhat.devtools.lsp4ij</depends>
@@ -15,6 +15,7 @@
   <extensions defaultExtensionNs="com.intellij">
     <fileIconProvider implementation="local.pycpp.PackageIcons" order="first"/>
     <iconProvider implementation="local.pycpp.PackageIcons" order="first"/>
+    <treeStructureProvider implementation="local.pycpp.BridgeTree" order="last"/>
     <directoryIndexExcludePolicy implementation="local.pycpp.Exclude"/>
     <postStartupActivity implementation="local.pycpp.Bridge"/>
     <projectService serviceImplementation="local.pycpp.Watch"/>

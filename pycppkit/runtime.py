@@ -32,16 +32,35 @@ def record(cache, event, **details):
         print(json.dumps(dict(at=time.time(), event=event, **details)), file=out)
 
 
+BRIDGE_HEADER = 'pycpp-bridge.hpp'
+
+
+def tools_dir(pkg):
+    bridge = pkg / '_pycpp'
+    if (bridge / 'cache/owner.json').is_file() or (bridge / 'pycpp.json').is_file():
+        return bridge
+    return pkg / 'tools'
+
+
+def outputs(pkg):
+    tools = tools_dir(pkg)
+    return tools if tools.name == '_pycpp' else pkg
+
+
 def inputs(pkg, deps):
-    files = {pkg / 'api.hpp', *pkg.glob('api_*.hpp'), *(pkg / f for f in deps)}
+    files = {pkg / f for f in deps}
+    if tools_dir(pkg).name == '_pycpp':
+        files.add(pkg / BRIDGE_HEADER)
+    else:
+        files.update([pkg / 'api.hpp', *pkg.glob('api_*.hpp')])
     return {str(p.relative_to(pkg)): digest(p) for p in sorted(files)}
 
 
 def sync(pkg, cfg, via):
     """Caller holds the package lock. Recheck the input before publishing either file."""
-    cache = pkg / 'tools/cache'
+    cache = tools_dir(pkg) / 'cache'
     marker = cache / 'generation.json'
-    stub, cpp = pkg / '__init__.pyi', cache / 'bindings.cpp'
+    stub, cpp = outputs(pkg) / '__init__.pyi', cache / 'bindings.cpp'
     old = json.loads(marker.read_text()) if marker.exists() else {}
     while True:
         before = inputs(pkg, old.get('deps', []))
@@ -86,10 +105,11 @@ def run(command, cache):
 def build_inputs(pkg, deps):
     # Content for our own sources, metadata for external include paths reported by Ninja.
     # Only descend into the enabled package, never traverse the build or the Python project.
+    ignored = tools_dir(pkg).name
     local = {}
     for root, dirs, files in os.walk(pkg):
         dirs[:] = [d for d in dirs if not d.startswith('.') and d != '__pycache__'
-                   and not (root == str(pkg) and d == 'tools')]
+                   and not (root == str(pkg) and d == ignored)]
         for name in files:
             if not name.startswith('.') and name.lower().endswith(('.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx', '.inc', '.ipp')):
                 path = Path(root) / name
@@ -107,7 +127,7 @@ def build_inputs(pkg, deps):
 
 
 def build(pkg, cfg, configure_only=False):
-    tools = pkg / 'tools'
+    tools = tools_dir(pkg)
     cache, out = tools / 'cache', tools / 'cache/build'
     cmake, ninja = cfg['cmake'], cfg['ninja']
     ext = sysconfig.get_config_var('EXT_SUFFIX')
@@ -159,19 +179,21 @@ def build(pkg, cfg, configure_only=False):
 
 def export(pkg, module):
     """Publish only successfully loaded binaries. Retire other ABIs when C++ changes."""
-    cache = pkg/'tools/cache'
+    tools = tools_dir(pkg)
+    output = outputs(pkg)
+    cache = tools/'cache'
     marker = cache/'exports.json'
     previous = json.loads(marker.read_text()) if marker.is_file() else {}
     state = json.loads((cache/'success.json').read_text())
-    key = [state['inputs'][0], state['tag'][3], digest(pkg/'tools/options.cmake'),
-           digest(pkg/'tools/CMakeLists.txt'), json.loads(state['tag'][4])[-1]]
+    key = [state['inputs'][0], state['tag'][3], digest(tools/'options.cmake'),
+           digest(tools/'CMakeLists.txt'), json.loads(state['tag'][4])[-1]]
     revision = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
     files = previous.get('files', {})
-    target = pkg/module.name
+    target = output/module.name
     if target.is_symlink() or (target.exists() and digest(target) != files.get(target.name)):
         raise ImportError(f'pycpp: unexpected or changed {target}. Move it aside before rebuilding.')
     if previous.get('revision') != revision:
-        for p in pkg.glob('_native.cpython-*-darwin.so'):
+        for p in output.glob('_native.cpython-*-darwin.so'):
             if p != target and p.name in files and not p.is_symlink() and digest(p) == files[p.name]:
                 p.unlink()
         files = {}
@@ -183,10 +205,10 @@ def export(pkg, module):
 
 
 def prepare(pkg, mode='load'):
-    tools = pkg / 'tools'
+    tools = tools_dir(pkg)
     config = tools / 'pycpp.json'
     if not config.is_file():
-        raise ImportError(f'Run pycpp init --package {pkg.name} in {pkg.parent} first')
+        raise ImportError(f'Run pycpp init {pkg.name} in {pkg.parent} first')
     cache = tools / 'cache'
     with (cache / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -202,7 +224,7 @@ def prepare(pkg, mode='load'):
             if mode == 'configure':
                 return
             if module and checked == inputs(pkg, checked):
-                # a.cpp and b.cpp must not share a pybind11 module in the same interpreter.
+                # Give each extension a unique qualified module name.
                 package = (__package__ or '').rpartition('.')[0] or pkg.name
                 spec = importlib.util.spec_from_file_location(package + '._native', module)
                 native = importlib.util.module_from_spec(spec)

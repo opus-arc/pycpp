@@ -33,6 +33,11 @@ public final class Watch implements Disposable, BulkFileListener {
                 Document d = event.getDocument();
                 VirtualFile f = FileDocumentManager.getInstance().getFile(d);
                 if (f == null || !f.isInLocalFileSystem()) return;
+                if ("pycpp-bridge.hpp".equals(f.getName())) {
+                    // A user may have had this document open before init or move.
+                    Path dir = Bridge.root(f, project);
+                    if (dir != null && !jobs.containsKey(dir) && Bridge.enabled(dir)) attach(dir);
+                }
                 for (Job job : jobs.values()) {
                     if (!job.accepts(f.getPath())) continue;
                     long revision = d.getModificationStamp();
@@ -71,9 +76,22 @@ public final class Watch implements Disposable, BulkFileListener {
                     : e instanceof VFilePropertyChangeEvent r ? r.getOldPath() : e.getPath();
                 jobs.forEach((pkg, job) -> {
                     if ((pkg.toString().equals(old) || pkg.toString().startsWith(old + "/")
-                            || old.equals(job.prefix + "tools/pycpp.json")) && !Bridge.enabled(pkg)
+                            || old.equals(job.tools + "/pycpp.json") || old.equals(job.tools.toString())) && !Bridge.enabled(pkg)
                             && jobs.remove(pkg, job)) job.cancel();
                 });
+            }
+            if (e instanceof VFileCreateEvent || e instanceof VFileMoveEvent
+                    || (e instanceof VFilePropertyChangeEvent r && r.isRename())) {
+                VirtualFile file = e.getFile();
+                if (file != null && file.isValid() && file.isDirectory() && file.isInLocalFileSystem()
+                        && file.getPath().startsWith(project.getBasePath() + "/")) {
+                    VirtualFile header = file.findChild("pycpp-bridge.hpp");
+                    if (header != null) file = header;
+                }
+                if (file != null && file.isValid() && "pycpp-bridge.hpp".equals(file.getName())) {
+                    Path dir = Bridge.root(file, project);
+                    if (dir != null && Bridge.enabled(dir)) attach(dir);
+                }
             }
             changed(e.getPath());
             if (e instanceof VFilePropertyChangeEvent r && r.isRename()) changed(r.getOldPath());
@@ -94,18 +112,25 @@ public final class Watch implements Disposable, BulkFileListener {
     }
 
     private final class Job {
-        final Path pkg;
+        final Path pkg, tools;
+        final boolean bridge;
         final String prefix;
-        volatile Set<String> inputs = Set.of("api.hpp");
+        volatile Set<String> inputs;
         ScheduledFuture<?> future;
         volatile boolean idleSave;
         boolean accepts(String path) {
             if (!path.startsWith(prefix)) return false;
             String n = path.substring(prefix.length());
-            return inputs.contains(n) || (n.startsWith("api_") && n.endsWith(".hpp")
+            return inputs.contains(n) || (!bridge && n.startsWith("api_") && n.endsWith(".hpp")
                     && !n.contains("/") && !n.contains("~"));
         }
-        Job(Path p) { pkg = p; prefix = p + "/"; }
+        Job(Path p) {
+            pkg = p;
+            prefix = p + "/";
+            tools = Bridge.tools(p);
+            bridge = tools.getFileName().toString().equals("_pycpp");
+            inputs = Set.of(bridge ? "pycpp-bridge.hpp" : "api.hpp");
+        }
         synchronized void cancel() { if (future != null) future.cancel(false); }
         synchronized void schedule() {
             cancel();
@@ -135,11 +160,17 @@ public final class Watch implements Disposable, BulkFileListener {
                     int status = child.waitFor();
                     if (closed || project.isDisposed() || !Bridge.enabled(pkg)) return;
                     if (status != 0) {
-                        message("PyCpp · " + result.replace(prefix,"").lines().findFirst().orElse("see tools/cache/error.txt"));
+                        Path pending = tools.resolve("cache/watch.txt");
+                        if (bridge && Files.isRegularFile(pending)) {
+                            var all = new HashSet<>(inputs);
+                            all.addAll(Files.readAllLines(pending));
+                            inputs = Set.copyOf(all);
+                        }
+                        message("PyCpp · " + result.replace(prefix,"").lines().findFirst().orElse("see " + tools + "/cache/error.txt"));
                         return;
                     }
-                    inputs = Set.copyOf(Files.readAllLines(pkg.resolve("tools/cache/inputs.txt")));
-                    LocalFileSystem.getInstance().refreshNioFiles(List.of(pkg.resolve("__init__.pyi")), true, false, null);
+                    inputs = Set.copyOf(Files.readAllLines(tools.resolve("cache/inputs.txt")));
+                    LocalFileSystem.getInstance().refreshNioFiles(List.of((bridge ? tools : pkg).resolve("__init__.pyi")), true, false, null);
                 } catch (Exception ex) { message("PyCpp · " + ex.getMessage()); }
             }
         }

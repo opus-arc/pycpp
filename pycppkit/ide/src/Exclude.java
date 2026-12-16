@@ -10,6 +10,6 @@ public final class Exclude implements DirectoryIndexExcludePolicy {
 
     public String[] getExcludeUrlsForProject() {
         return Bridge.packages(project).stream()
-            .map(d -> VfsUtilCore.pathToUrl(d.resolve("tools/cache").toString())).toArray(String[]::new);
+            .map(d -> VfsUtilCore.pathToUrl(Bridge.tools(d).resolve("cache").toString())).toArray(String[]::new);
     }
 }
