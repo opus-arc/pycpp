@@ -1,0 +1,301 @@
+"""Generate CPython slots and positional-only stubs from the same class description."""
+from dataclasses import dataclass
+import keyword
+from pathlib import Path
+
+from clang.cindex import AccessSpecifier as Access, CursorKind as K, RefQualifierKind, TypeKind
+
+INTEGERS = {'int', 'long', 'long long', 'short', 'unsigned int', 'unsigned long',
+            'unsigned long long', 'unsigned short', 'signed char', 'unsigned char'}
+SCALARS = {**dict.fromkeys(INTEGERS, 'int'), 'void': 'None', 'float': 'float',
+           'double': 'float', 'bool': 'bool', 'std::string': 'str', 'pycpp::Int': 'int'}
+OPERATORS = {'operator[]': '__getitem__', 'operator+': '__add__',
+             'operator==': '__eq__', 'operator<': '__lt__'}
+
+
+def reject(c, msg):
+    p = c.location
+    raise ValueError(f'{p.file}:{p.line}:{p.column}: {msg} ({c.displayname})')
+
+
+def identifier(c):
+    n = c.spelling
+    if not n.isascii() or not n.isidentifier() or keyword.iskeyword(n) or n.startswith('_'):
+        reject(c, 'expected a public Python name')
+    return n
+
+
+def scalar(t, c):
+    name = t.spelling.removeprefix('const ')
+    if name not in SCALARS:
+        name = t.get_canonical().spelling.removeprefix('const ')
+    if name not in SCALARS:
+        reject(c, f'unsupported type {t.spelling!r}')
+    return name, SCALARS[name]
+
+
+def convert(t, c):
+    if t.kind == TypeKind.LVALUEREFERENCE:
+        t = t.get_pointee()
+        if not t.is_const_qualified():
+            reject(c, 'only const references are supported')
+    if t.spelling.removeprefix('const ').startswith('std::vector<') and t.get_num_template_arguments() == 1:
+        elem, hint = scalar(t.get_template_argument_type(0), c)
+        return f'std::vector<{elem}>', f'list[{hint}]'
+    return scalar(t, c)
+
+
+@dataclass
+class Method:
+    source: object
+    name: str
+    args: list
+    result: str
+    hint: str
+
+    def stub(self, name=None):
+        params = ''.join(f', {n}: {hint}' for n, _, hint in self.args)
+        return f'    def {name or self.name}(self{params}, /) -> {self.hint}: ...'
+
+    def unpack(self, items):
+        return ', '.join(f'detail::from<{kind}>({item})' for (_, kind, _), item in zip(self.args, items))
+
+    def wrapper(self):
+        count = len(self.args)
+        flag = ('METH_NOARGS', 'METH_O', 'METH_FASTCALL')[min(count, 2)]
+        check = ''
+        sig = 'PyObject* arg'
+        items = ['arg'] if count else []
+        if count > 1:
+            sig = 'PyObject* const* args, Py_ssize_t n'
+            check = f'if (n != {count}) detail::type_error("{self.name} expects {count} arguments");'
+            items = [f'args[{i}]' for i in range(count)]
+        expr = f'B::get(self).{self.source.spelling}({self.unpack(items)})'
+        body = expr + '; Py_RETURN_NONE;' if self.result == 'void' else f'return detail::to({expr});'
+        key = '(n ? args[0] : nullptr)' if count > 1 else ('arg' if count else '')
+        fn = f'call_{self.name}'
+        code = f"""static PyObject* {fn}(PyObject* self, {sig}) {{
+    try {{ {check} {body} }}
+    catch (...) {{ return detail::translate({key}); }}
+}}"""
+        entry = f'{{"{self.name}", reinterpret_cast<PyCFunction>({fn}), {flag}, nullptr}}'
+        return code, entry
+
+
+def describe(c):
+    name = identifier(c)
+    if not c.is_definition():
+        reject(c, 'expected a complete class')
+    methods = {}
+    iterators = {}
+    declared_ctor = False
+    for m in c.get_children():
+        if m.kind == K.CXX_BASE_SPECIFIER:
+            reject(m, 'inheritance is unsupported')
+        if m.kind == K.CONSTRUCTOR:
+            declared_ctor = True
+        if m.kind == K.DESTRUCTOR and (m.access_specifier != Access.PUBLIC or m.is_deleted_method()):
+            reject(m, 'destructor must be public and usable')
+        if m.kind == K.CXX_ACCESS_SPEC_DECL or m.access_specifier != Access.PUBLIC:
+            continue
+        if m.kind == K.DESTRUCTOR:
+            continue
+        if m.kind not in (K.CXX_METHOD, K.CONSTRUCTOR):
+            reject(m, 'expected an ordinary public method')
+        if (m.is_deleted_method() or m.type.is_function_variadic() or
+                (m.kind == K.CXX_METHOD and (m.is_static_method() or m.is_virtual_method()))):
+            reject(m, 'expected a concrete non-variadic instance method')
+        if m.type.get_ref_qualifier() == RefQualifierKind.RVALUE:
+            reject(m, 'a Python instance cannot call an rvalue-only method')
+        if m.spelling in ('begin', 'end'):
+            if list(m.get_arguments()) or m.spelling in iterators:
+                reject(m, 'expected a single pair of zero-argument begin/end methods')
+            iterators[m.spelling] = m
+            continue
+        if m.kind == K.CONSTRUCTOR:
+            n = '__init__'
+        else:
+            n = OPERATORS.get(m.spelling) or identifier(m)
+        if n in methods:
+            reject(m, 'overloads are unsupported')
+        args = []
+        for p in m.get_arguments():
+            if any(t.spelling == '=' for t in p.get_tokens()):
+                reject(p, 'class arguments cannot have defaults')
+            arg = identifier(p)
+            if arg == 'self':
+                reject(p, 'self is reserved')
+            if n in ('__eq__', '__lt__', '__add__') and p.type.spelling in (name, 'const '+name+' &'):
+                args.append((arg, name, 'object' if n == '__eq__' else repr(name)))
+            else:
+                args.append((arg, *convert(p.type, p)))
+        result, hint = ('void', 'None') if n == '__init__' else (
+            (name, repr(name)) if n == '__add__' and m.result_type.spelling == name
+            else convert(m.result_type, m))
+        methods[n] = Method(m, n, args, result, hint)
+    if declared_ctor and '__init__' not in methods:
+        reject(c, 'no accessible constructor')
+    if iterators and (len(iterators) != 2 or
+                      iterators['begin'].result_type != iterators['end'].result_type):
+        reject(c, 'begin and end must return the same iterator type')
+    methods.setdefault('__init__', Method(c, '__init__', [], 'void', 'None'))
+    return name, methods, iterators
+
+
+def render(c):
+    name, methods, iterators = describe(c)
+    ctor = methods.pop('__init__')
+    count = len(ctor.args)
+    init = ctor.unpack([f'PyTuple_GET_ITEM(args, {i})' for i in range(count)])
+    stub = [f'class {name}:', ctor.stub()]
+    ns = 'pycpp_bind_' + name
+    code = [f"""namespace {ns} {{
+namespace detail = ::pycpp_detail;
+using B = detail::Box<::{name}>;
+static PyObject* create(PyTypeObject* type, PyObject* args, PyObject* kw) {{
+    try {{
+        if (PyTuple_GET_SIZE(args) != {count} || (kw && PyDict_Size(kw)))
+            detail::type_error("{name} expects {count} positional arguments");
+        return B::make(type{', ' if init else ''}{init});
+    }} catch (...) {{ return detail::translate(); }}
+}}"""]
+    table = []
+    slots = {'Py_tp_new':'create', 'Py_tp_dealloc':'B::drop', 'Py_tp_methods':'methods'}
+    special = {'__add__', '__eq__', '__lt__'}
+    for n, method in methods.items():
+        stub.append(method.stub())
+        if n in special:
+            exp = name if n == '__add__' else 'bool'
+            if method.result != exp or [t for _, t, _ in method.args] != [name]:
+                reject(method.source, 'operator requires a matching class operand and result')
+            continue
+        fn, entry = method.wrapper()
+        code.append(fn)
+        if n != '__getitem__':
+            table.append(entry)
+        if n in ('str', 'repr'):
+            if method.args or method.hint != 'str':
+                reject(method.source, f'{n}() must return std::string')
+            slots['Py_tp_'+n] = 'slot_'+n
+            stub.append(method.stub(f'__{n}__'))
+            code.append(f'static PyObject* slot_{n}(PyObject* o) {{ return call_{n}(o, nullptr); }}')
+        if n == 'size':
+            if method.args or method.result not in INTEGERS:
+                reject(method.source, 'size() must return a native integer')
+            slots['Py_mp_length'] = 'size_slot'
+            stub.append(method.stub('__len__'))
+            code.append("""static Py_ssize_t size_slot(PyObject* self) {
+    try { return detail::length(B::get(self).size()); }
+    catch (...) { detail::translate(); return -1; }
+}""")
+
+    get = methods.get('__getitem__') or methods.get('get')
+    if get and len(get.args) == 1 and get.result != 'void':
+        slots['Py_mp_subscript'] = 'call_'+get.name
+        if get.name == 'get':
+            stub.append(get.stub('__getitem__'))
+        write = methods.get('set')
+        erase = methods.get('erase')
+        if write and len(write.args) == 2 and write.result == 'void':
+            stub.append(write.stub('__setitem__'))
+        else:
+            write = None
+        if erase and len(erase.args) == 1 and erase.result == 'void':
+            stub.append(erase.stub('__delitem__'))
+        else:
+            erase = None
+        if write or erase:
+            slots['Py_mp_ass_subscript'] = 'assign'
+            store = 'detail::type_error("assignment unsupported");'
+            delete = 'detail::type_error("deletion unsupported");'
+            if write:
+                store = f'B::get(self).set({write.unpack(["key","value"])});'
+            if erase:
+                delete = f'B::get(self).erase({erase.unpack(["key"])});'
+            code.append(f"""static int assign(PyObject* self, PyObject* key, PyObject* value) {{
+    try {{
+        if (value) {{ {store} }} else {{ {delete} }}
+        return 0;
+    }} catch (...) {{ detail::translate(key); return -1; }}
+}}""")
+    elif '__getitem__' in methods:
+        reject(get.source, 'operator[] needs a single argument and a return value')
+
+    if '__add__' in methods:
+        slots['Py_nb_add'] = 'add'
+        code.append("""static PyObject* add(PyObject* a, PyObject* b) {
+    if (Py_TYPE(a) != Py_TYPE(b)) Py_RETURN_NOTIMPLEMENTED;
+    try { return B::make(Py_TYPE(a), B::get(a) + B::get(b)); }
+    catch (...) { return detail::translate(); }
+}""")
+    if '__eq__' in methods or '__lt__' in methods:
+        slots['Py_tp_richcompare'] = 'compare'
+        code.append("""static PyObject* compare(PyObject* a, PyObject* b, int op) {
+    if (Py_TYPE(a) != Py_TYPE(b)) Py_RETURN_NOTIMPLEMENTED;
+    try {
+        auto& x = B::get(a);
+        auto& y = B::get(b);""")
+        if '__eq__' in methods:
+            slots['Py_tp_hash'] = 'PyObject_HashNotImplemented'
+            code.append('        if (op == Py_EQ || op == Py_NE) return detail::to((x == y) == (op == Py_EQ));')
+        if '__lt__' in methods:
+            code.append('        if (op == Py_LT) return detail::to(x < y);\n        if (op == Py_GT) return detail::to(y < x);')
+        code.append('        Py_RETURN_NOTIMPLEMENTED;\n    } catch (...) { return detail::translate(); }\n}')
+    values = methods.get('keys') or methods.get('values')
+    if iterators:
+        slots['Py_tp_iter'] = 'iterate'
+        stub.append('    def __iter__(self, /) -> _Iterator[_Any]: ...')
+        code.append("""static PyObject* iterate(PyObject* self) {
+    try {
+        auto& data = B::get(self);
+        auto first = data.begin();
+        using V = typename std::iterator_traits<decltype(first)>::value_type;
+        return detail::iterator(detail::to(std::vector<V>(first, data.end())));
+    } catch (...) { return detail::translate(); }
+}""")
+    elif values and not values.args and values.result.startswith('std::vector<'):
+        slots['Py_tp_iter'] = 'iterate'
+        stub.append(f"    def __iter__(self, /) -> _Iterator[{values.hint[5:-1]}]: ...")
+        code.append(f"""static PyObject* iterate(PyObject* self) {{
+    return detail::iterator(call_{values.name}(self, nullptr));
+}}""")
+    table.append('{nullptr, nullptr, 0, nullptr}')
+    code.append('static PyMethodDef methods[] = {\n    ' + ',\n    '.join(table) + '\n};')
+    entries = [f'{{{k}, reinterpret_cast<void*>({v})}}' for k,v in slots.items()]
+    entries.append('{0, nullptr}')
+    code.append('static PyType_Slot slots[] = {\n    ' + ',\n    '.join(entries) + '\n};')
+    code.append(f'}} // namespace {ns}')
+    install = f'{ns}::B::publish(m, "{name}", {ns}::slots)'
+    return '\n'.join(stub)+'\n', '\n'.join(code)+'\n', install
+
+
+def emit(classes):
+    stubs, code, installs = zip(*classes)
+    stub = '\n'.join(stubs)
+    if '_Any]' in stub:
+        stub = 'from typing import Any as _Any\n' + stub
+    if '_Iterator[' in stub:
+        stub = 'from typing import Iterator as _Iterator\n\n' + stub
+    support = Path(__file__).with_suffix('.hpp').read_text()
+    registrations = '\n'.join(f'        if ({call} < 0) return -1;' for call in installs)
+    cpp = support + '\n'.join(code) + """
+static int pycpp_register(PyObject* m) {
+    try {
+""" + registrations + """
+        return 0;
+    } catch (...) { pycpp_detail::translate(); return -1; }
+}
+"""
+    return stub, cpp
+
+
+MODULE = """
+static PyModuleDef_Slot pycpp_exec[] = {
+    {Py_mod_exec, reinterpret_cast<void*>(pycpp_register)},
+    {0, nullptr}
+};
+static PyModuleDef pycpp_module = {
+    PyModuleDef_HEAD_INIT, "_native", nullptr, 0, nullptr, pycpp_exec
+};
+PyMODINIT_FUNC PyInit__native() { return PyModuleDef_Init(&pycpp_module); }
+"""

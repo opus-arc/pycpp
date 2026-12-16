@@ -66,7 +66,7 @@ BRIDGE = {
 RUNTIME_110 = '7b57b7000488e22791bc5730bae7de8195571a528ad6ee88b3012cd43bcf28aa'
 OLD_RUNTIME = 'bdd8afcb90d5ca48530afd962cfa46126c1532ad955084862258a756f7ac5dfc'
 OLD_CMAKE = '7ff3e0933762b31c9b0422ab91388cc9e318b7c802a9e8a5cc59935849e6b8a4'
-MANAGED = ('runtime.py', 'CMakeLists.txt')
+MANAGED = ('runtime.py', 'CMakeLists.txt', 'pycpp.hpp')
 OWNER = 'opus-arc/pycpp:1'
 ROOT_FILES = {'inputs.txt', 'success.json', 'last-build.txt', 'lock', 'events.jsonl',
               'generation.json', 'configured.json', 'error.txt', 'checked'}
@@ -79,7 +79,7 @@ CMAKE_FILES = {'cmake.check_cache', 'CMakeConfigureLog.yaml', 'rules.ninja', 'cm
 
 def check_paths(pkg):
     for p in (pkg, pkg/'tools', pkg/'tools/cache', pkg/'tools/cache/build',
-              pkg/'tools/cache/lock', pkg/'tools/pycpp.json', pkg/'tools/cache/owner.json',
+              pkg/'tools/pycpp.hpp', pkg/'tools/cache/lock', pkg/'tools/pycpp.json', pkg/'tools/cache/owner.json',
               pkg/'tools/cache/exports.json', pkg/'tools/cache/generation.json', pkg/'tools/runtime.py', pkg/'tools/CMakeLists.txt',
               pkg/'__init__.py', pkg/'__init__.pyi'):
         if p.is_symlink():
@@ -139,6 +139,8 @@ def validate_init(pkg, adopt):
             raise ValueError('This is an import-only package. Restore your private C++ sources to develop it.')
         for name in MANAGED:
             path = pkg/'tools'/name
+            if name == 'pycpp.hpp' and not path.exists():  # Upgrade a 1.2 package.
+                continue
             if not managed_file(path):
                 raise ValueError(f'Unrecognized or modified {path}. No changes made.')
         return 'update'
@@ -232,7 +234,7 @@ def clear(pkg, dry_run=False, keep_sources=False):
         current = receipt.get('owner') == OWNER
         known_entry = any(matches(pkg/'__init__.py', s) for s in (ENTRY, OLD_ENTRY))
         known_tools = [tools/n for n in MANAGED if managed_file(tools/n)]
-        if not ((known_entry and known_tools) or (current and (known_entry or len(known_tools) == 2))):
+        if not ((known_entry and known_tools) or (current and (known_entry or len(known_tools) >= 2))):
             raise ValueError(f'Unrecognized package {pkg}. No files removed.')
         generation = read_json(cache/'generation.json')
         remove, dirs = set(), {pkg, tools, cache}

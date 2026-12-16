@@ -1,0 +1,179 @@
+// Embedded in bindings.cpp only for packages with native classes.
+#include "tools/pycpp.hpp"
+#include <iterator>
+#include <limits>
+#include <climits>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+namespace pycpp_detail {
+struct PythonError {};
+
+inline PyObject* translate(PyObject* key = nullptr) noexcept {
+    try { throw; }
+    catch (const PythonError&) { /* keep the original Python exception */ }
+    catch (const pycpp::KeyError&) { PyErr_SetObject(PyExc_KeyError, key ? key : Py_None); }
+    catch (const std::bad_alloc&) { return PyErr_NoMemory(); }
+    catch (const std::out_of_range& e) { PyErr_SetString(PyExc_IndexError, e.what()); }
+    catch (const std::invalid_argument& e) { PyErr_SetString(PyExc_ValueError, e.what()); }
+    catch (const std::overflow_error& e) { PyErr_SetString(PyExc_OverflowError, e.what()); }
+    catch (const std::exception& e) { PyErr_SetString(PyExc_RuntimeError, e.what()); }
+    catch (...) { PyErr_SetString(PyExc_RuntimeError, "unhandled C++ exception"); }
+    return nullptr;
+}
+
+[[noreturn]] inline void type_error(const char* msg) {
+    PyErr_SetString(PyExc_TypeError, msg);
+    throw PythonError{};
+}
+
+template<class T> T integer(PyObject* obj) {
+    static_assert(std::is_integral_v<T> && sizeof(T) <= sizeof(long long));
+#if defined(PyUnstable_Long_IsCompact) && defined(PyUnstable_Long_CompactValue) && !defined(PYCPP_PORTABLE_LONG)
+    // CPython 3.12+. Use the published inline helpers only where available.
+    auto* n = reinterpret_cast<PyLongObject*>(obj);
+    if (__builtin_expect(PyLong_CheckExact(obj) && PyUnstable_Long_IsCompact(n), 1)) {
+        auto x = PyUnstable_Long_CompactValue(n);
+        if constexpr (std::is_signed_v<T>) {
+            if (x >= std::numeric_limits<T>::min() && x <= std::numeric_limits<T>::max())
+                return static_cast<T>(x);
+        } else if (x >= 0 && static_cast<unsigned long long>(x) <= std::numeric_limits<T>::max()) {
+            return static_cast<T>(x);
+        }
+    }
+#endif
+    if constexpr (std::is_signed_v<T>) {
+        auto x = PyLong_AsLongLong(obj);
+        if (x == -1 && PyErr_Occurred()) throw PythonError{};
+        if (x >= std::numeric_limits<T>::min() && x <= std::numeric_limits<T>::max())
+            return static_cast<T>(x);
+    } else {
+        auto x = PyLong_AsUnsignedLongLong(obj);
+        if (x == ULLONG_MAX && PyErr_Occurred()) throw PythonError{};
+        if (x <= std::numeric_limits<T>::max()) return static_cast<T>(x);
+    }
+    throw std::overflow_error("integer out of range for C++ argument");
+}
+
+template<class T> T from(PyObject* obj) {
+    if constexpr (std::is_same_v<T, pycpp::Int>) {
+        if (__builtin_expect(!PyLong_CheckExact(obj), 0)) type_error("expected an exact int");
+        return pycpp::Int::borrow(obj);
+    } else if constexpr (std::is_same_v<T, std::string>) {
+        Py_ssize_t n;
+        auto* s = PyUnicode_AsUTF8AndSize(obj, &n);
+        if (!s) throw PythonError{};
+        return std::string(s, n);
+    } else if constexpr (std::is_same_v<T, bool>) {
+        if (!PyBool_Check(obj)) type_error("expected bool");
+        return obj == Py_True;
+    } else if constexpr (std::is_floating_point_v<T>) {
+        double x = PyFloat_AsDouble(obj);
+        if (x == -1 && PyErr_Occurred()) throw PythonError{};
+        return static_cast<T>(x);
+    } else if constexpr (std::is_integral_v<T>) {
+        return integer<T>(obj);
+    } else {
+        // Take a stable snapshot before a conversion can call back into Python.
+        PyObject* seq = PySequence_Tuple(obj);
+        if (!seq) throw PythonError{};
+        T result;
+        try {
+            auto n = PyTuple_GET_SIZE(seq);
+            result.reserve(n);
+            for (Py_ssize_t i = 0; i < n; ++i)
+                result.push_back(from<typename T::value_type>(PyTuple_GET_ITEM(seq, i)));
+        } catch (...) { Py_DECREF(seq); throw; }
+        Py_DECREF(seq);
+        return result;
+    }
+}
+
+template<class I> Py_ssize_t length(I n) {
+    if ((std::is_signed_v<I> && n < 0) || static_cast<unsigned long long>(n) > PY_SSIZE_T_MAX)
+        throw std::overflow_error("invalid container length");
+    return static_cast<Py_ssize_t>(n);
+}
+
+inline PyObject* to(pycpp::Int v) {
+    if (!v) throw std::invalid_argument("empty pycpp::Int");
+    return v.release();
+}
+inline PyObject* to(std::string s) {
+    return PyUnicode_DecodeUTF8(s.data(), length(s.size()), "strict");
+}
+template<class T, std::enable_if_t<std::is_arithmetic_v<T>, int> = 0>
+PyObject* to(T value) {
+    if constexpr (std::is_same_v<T, bool>) return PyBool_FromLong(value);
+    else if constexpr (std::is_floating_point_v<T>) return PyFloat_FromDouble(value);
+    else if constexpr (std::is_signed_v<T>) return PyLong_FromLongLong(value);
+    else return PyLong_FromUnsignedLongLong(value);
+}
+template<class T> PyObject* to(std::vector<T> values) {
+    auto n = length(values.size());
+    PyObject* list = PyList_New(n);
+    if (!list) return nullptr;
+    try {
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            auto* v = to(static_cast<const T&>(values[i]));
+            if (!v) throw PythonError{};
+            PyList_SET_ITEM(list, i, v);
+        }
+    } catch (...) { Py_DECREF(list); throw; }
+    return list;
+}
+
+inline PyObject* iterator(PyObject* snapshot) {
+    if (!snapshot) return nullptr;
+    auto* it = PyObject_GetIter(snapshot);
+    Py_DECREF(snapshot);
+    return it;
+}
+
+// Store the native object inside its final Python type. No second allocation.
+template<class T> struct Box {
+    PyObject_HEAD
+    static_assert(alignof(T) <= alignof(void*), "over-aligned class: store it behind a pointer");
+    static_assert(std::is_nothrow_destructible_v<T>, "a destructor cannot raise");
+    alignas(T) unsigned char data[sizeof(T)];
+
+    static T& get(PyObject* self) noexcept {
+        return *std::launder(reinterpret_cast<T*>(reinterpret_cast<Box*>(self)->data));
+    }
+    template<class... Args> static PyObject* make(PyTypeObject* type, Args&&... args) {
+        auto* obj = type->tp_alloc(type, 0);
+        if (!obj) return nullptr;
+        try {
+            ::new (reinterpret_cast<Box*>(obj)->data) T(std::forward<Args>(args)...);
+        } catch (...) {
+            type->tp_free(obj);
+            Py_DECREF(type);
+            throw;
+        }
+        return obj;
+    }
+    static void drop(PyObject* self) noexcept {
+        auto* type = Py_TYPE(self);
+        get(self).~T();
+        type->tp_free(self);
+        Py_DECREF(type);
+    }
+    static int publish(PyObject* module, const char* name, PyType_Slot* slots) {
+        const char* base = PyModule_GetName(module);
+        if (!base) return -1;
+        auto path = std::string(base) + "." + name;
+        unsigned flags = Py_TPFLAGS_DEFAULT;
+#ifdef Py_TPFLAGS_IMMUTABLETYPE
+        flags |= Py_TPFLAGS_IMMUTABLETYPE;
+#endif
+        PyType_Spec spec{path.c_str(), sizeof(Box), 0, flags, slots};
+        auto* cls = PyType_FromSpec(&spec);
+        if (!cls) return -1;
+        if (PyModule_AddObject(module, name, cls) < 0) { Py_DECREF(cls); return -1; }
+        return 0;
+    }
+};
+} // namespace pycpp_detail

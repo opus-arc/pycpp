@@ -1,6 +1,6 @@
 # PyCpp
 
-Write ordinary C++ functions in a Python project. Import them from Python and get completions in PyCharm. The Homebrew package targets Apple Silicon Macs.
+Write ordinary C++ functions and classes in a Python project. Import them from Python and get completions in PyCharm. The Homebrew package targets Apple Silicon Macs.
 
 ## Start
 
@@ -34,6 +34,45 @@ import cpp
 
 assert cpp.lerp(2, 6) == 4.0
 assert cpp.lerp(2, 6, 0.25) == 3.0
+```
+
+## Native classes in 1.3
+
+Use a CLI reporting 1.3.0 or newer. The Homebrew formula can lag the main branch.
+Run `pycpp init` once for each existing development package after upgrading.
+Existing functions keep their keyword arguments, defaults and Python names.
+
+A top-level class in `cpp/api.hpp` or `cpp/api_*.hpp` gets a CPython type and a matching
+`__init__.pyi` automatically. Put hot, short methods in the header for inlining.
+Large methods can stay in `api.cpp`. No export manifest or manual binding is required.
+
+```cpp
+// cpp/api_counter.hpp
+#pragma once
+#include <cstdint>
+
+class Counter {
+    std::int64_t total = 0;
+public:
+    void reset() { total = 0; }
+    std::int64_t value() const { return total; }
+    void set_value(std::int64_t value) { total = value; }
+};
+```
+
+```python
+import cpp
+counter = cpp.Counter()
+counter.set_value(191)
+assert counter.value() == 191
+```
+
+See [class mappings and constraints](NATIVE.md), the [stable-ID chain](examples/chain/cpp/api.hpp)
+and [two integer containers](examples/containers/cpp/api.hpp). To build disposable copies and run
+the correctness checks and per-operation latency target, use the project Python from this checkout.
+
+```sh
+python benchmarks/verify.py --strict --json /tmp/pycpp-results.json
 ```
 
 ## Several packages in one project
@@ -74,7 +113,7 @@ You can also enter a subdirectory and run init there. The nearest PyCharm projec
 - Edit `api.hpp` or additional top-level `api_*.hpp` public headers. Put implementation code in any .cpp, .cc or .cxx under the package. CMake picks up new sources on the next build. The tools directory, dot paths and Python bytecode directories are reserved.
 - In a trusted PyCharm project, editing a public header or a tracked local include triggers an 800 ms debounce. The plugin saves just that document, refreshes the stub and generates bindings without compiling. It leaves global save settings and keymaps alone. On a header error it keeps the last usable stub. Look in the IDE status bar and `cpp/tools/cache/error.txt`.
 - Run, Debug and test as usual. The first import in each Python process checks for changes and builds if needed. An invalid interface or failed build stops the import. Restart long-lived Python consoles or kernels after edits. Debugging covers Python.
-- Keep `api.hpp` even when it contains zero declarations. Global, non-overloaded functions with named arguments are supported. Use scalar types, std::string and common std::vector types with simple literal defaults. Keep classes, templates, namespaces, pointers and conditional APIs behind a simple function. The header validator uses the package directory, selected C++ standard and Apple SDK. Extra CMake options for the implementation can go in `cpp/tools/options.cmake` on target `_native`.
+- Keep `api.hpp` even when it contains zero declarations. Global, non-overloaded functions with named arguments are supported. Use scalar types, std::string and common std::vector types with simple literal defaults. For classes see [native bindings](NATIVE.md). Keep implementation templates, namespaces, pointers and conditional APIs private. The header validator uses the package directory, selected C++ standard and Apple SDK. Extra CMake options for the implementation can go in `cpp/tools/options.cmake` on target `_native`.
 - Use `pycpp init --package native_cpp` for a name collision. Select that package later by its full path or the same `--package` option. Use `--std 17` to select C++17 instead of C++20, or `--python /path/to/python` to set the initial compilation database. Runtime builds use the importing interpreter.
 
 ## Share with Python-only collaborators
@@ -125,6 +164,6 @@ Use `pycpp disable` to pause instead of removing the setup. Run `pycpp init` aga
 
 - Apple Silicon macOS with Homebrew, native CPython with development headers and recent Apple Command Line Tools or Xcode including libclang, clangd and the macOS SDK. The extension targets macOS 13 by default. Newer system APIs can require a newer target.
 - PyCharm 2025.2 or later with a bundled JBR compiler. The plugin builds locally against your installed IDE. Compatibility has been tested on PyCharm 2025.2.4 with Apple Clang 21, Python 3.11 and 3.14. Other IDE builds can require changes. Rerun init after an IDE or toolchain upgrade.
-- Homebrew supplies CMake, Ninja, a private Python 3.14 tool environment and [LSP4IJ](https://github.com/redhat-developer/lsp4ij) 0.30.2. The backend validates with libclang, uses [litgen](https://github.com/pthom/litgen) for stubs and [pybind11](https://github.com/pybind/pybind11) for bindings. Each dependency has its own license.
+- Homebrew supplies CMake, Ninja, a private Python 3.14 tool environment and [LSP4IJ](https://github.com/redhat-developer/lsp4ij) 0.30.2. The backend validates with libclang. Free functions use [litgen](https://github.com/pthom/litgen) and [pybind11](https://github.com/pybind/pybind11). Class stubs and native CPython slots come from the same declarations. Each dependency has its own license.
 - With PyCpp installed, run `python -m unittest discover -s tests -v` for temporary-project tests. Set `PYCPP_BIN` to test another installed launcher.
 - To uninstall, clear any development projects you want to dismantle, run `brew uninstall pycpp`, and remove PyCpp for PyCharm in the IDE Plugins page. Keep LSP4IJ if you use it elsewhere.
