@@ -14,7 +14,7 @@ from .project import ENTRY, clear, check_paths, install_files, matches, validate
 from .runtime import digest, prepare
 from .locations import destination, forget, import_hint, list_packages, locate, move, project_root, remember
 
-VERSION = '1.2.0'
+VERSION = '1.3.0'
 
 
 def output(*cmd):
@@ -53,8 +53,10 @@ def init(root, pkg, opts):
         raise ValueError('Requires Apple command line tools with libclang, CMake >= 3.24 and Ninja.')
     py = opts.python or shutil.which('python') or shutil.which('python3') or sys.executable
     output(py, '-I', '-c', 'import sys; assert sys.version_info >= (3, 9), "Python 3.9+ required"')
-    version = hashlib.sha256(Path(__file__).with_name('generate.py').read_bytes() +
-                             (std + clang + sdk + output(clang, '--version')).encode()).hexdigest()
+    generator = hashlib.sha256((std + clang + sdk + output(clang, '--version')).encode())
+    for file in ('generate.py', 'native.py', 'native.hpp', 'pycpp.hpp'):
+        generator.update(Path(__file__).with_name(file).read_bytes())
+    version = generator.hexdigest()
     prefix = tool_prefix()
     bind = Path(pybind11.get_include())
     if bind.is_relative_to(sys.prefix):
