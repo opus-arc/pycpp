@@ -1,16 +1,32 @@
-# C++ classes in PyCpp
+# C++ functions and classes in PyCpp
 
-Run `pycpp --version` and check for 1.3 or newer. Refresh an existing project with
+Use PyCpp 1.3.1 or newer for native free functions. Refresh an existing project with
 `pycpp init` once, or use `pycpp init --adopt` for a source-only folder with `cpp/api.hpp`.
 Keep a backup of hand-written sources. The package's sharing rules still ignore C++ source files.
 
-## What to write
+## Free functions
+
+Declare global functions in `api.hpp` or `api_*.hpp`. Supply a single implementation
+in a .cpp file or an inline definition in the public header. Use named parameters
+and one public declaration per name. Overloads, templates, variadic functions,
+consteval functions and non-inline header definitions are outside this interface.
+
+A function with arguments uses CPython METH_FASTCALL with METH_KEYWORDS.
+Positional calls read the argument array directly. Keyword calls also match
+names and check for missing, duplicate or unexpected arguments. Functions
+without arguments use METH_NOARGS. Names and literal defaults appear in both
+the .pyi file and inspect.signature. Defaults can be simple decimal numbers,
+booleans or ordinary UTF-8 string literals. Put computed defaults behind a
+separate function. A boolean parameter now requires a Python bool. Pass str
+for std::string. Out-of-range integers raise OverflowError. Native classes and
+functions share the same argument conversion and C++ exception handling.
+
+## Classes
 
 Declare a top-level concrete class or struct in an existing public header. Define methods
 there or in any implementation file under the package. Only public methods are exported.
 No changes to auto-save, Run, Debug, import syntax, or the package name are needed.
-Class-only packages skip litgen and pybind11 when generating and compiling bindings.
-Mixed packages register all classes once, alongside the original pybind11 free functions.
+A package can export both classes and functions in a single extension.
 The type owns its C++ value in place. There is no Python method forwarding layer.
 
 | C++ declaration | Python protocol |

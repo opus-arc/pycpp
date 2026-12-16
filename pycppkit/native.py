@@ -1,9 +1,12 @@
-"""Generate CPython slots and positional-only stubs from the same class description."""
+"""Generate CPython functions, type slots and stubs from Clang cursors."""
 from dataclasses import dataclass
+import ast
+import json
 import keyword
+import math
 from pathlib import Path
 
-from clang.cindex import AccessSpecifier as Access, CursorKind as K, RefQualifierKind, TypeKind
+from clang.cindex import AccessSpecifier as Access, CursorKind as K, RefQualifierKind, TokenKind, TypeKind
 
 INTEGERS = {'int', 'long', 'long long', 'short', 'unsigned int', 'unsigned long',
             'unsigned long long', 'unsigned short', 'signed char', 'unsigned char'}
@@ -45,6 +48,11 @@ def convert(t, c):
     return scalar(t, c)
 
 
+def argument(kind, item):
+    convert = 'integer' if kind in INTEGERS else 'from'
+    return f'detail::{convert}<{kind}>({item})'
+
+
 @dataclass
 class Method:
     source: object
@@ -59,9 +67,6 @@ class Method:
 
     def unpack(self, items):
         # Avoid an out-of-line forwarding call on scalar indices in Apple Clang.
-        def argument(kind, item):
-            convert = 'integer' if kind in INTEGERS else 'from'
-            return f'detail::{convert}<{kind}>({item})'
         return ', '.join(argument(kind, item) for (_, kind, _), item in zip(self.args, items))
 
     def wrapper(self):
@@ -273,24 +278,133 @@ static PyObject* create(PyTypeObject* type, PyObject* args, PyObject* kw) {{
     return '\n'.join(stub)+'\n', '\n'.join(code)+'\n', install
 
 
-def emit(classes):
-    stubs, code, installs = zip(*classes)
+def literal(p):
+    """Use Clang tokens for the C++ spelling and a literal-only Python signature."""
+    tokens = [t.spelling for t in p.get_tokens() if t.kind != TokenKind.COMMENT]
+    if '=' not in tokens:
+        return None
+    parts = tokens[tokens.index('=')+1:]
+    spelling = ''.join(parts)
+    if spelling in ('true', 'false'):
+        return spelling, spelling.title()
+    if len(parts) == 1 and spelling.startswith('"'):
+        # Clang escapes non-ASCII UTF-8 bytes as octal in the literal cursor.
+        for node in p.walk_preorder():
+            if node.kind == K.STRING_LITERAL:
+                value = ast.literal_eval('b' + node.spelling).split(b'\0')[0]
+                return spelling, ascii(value.decode('utf-8'))
+    if len(parts) == 1 or (len(parts) == 2 and parts[0] in ('+', '-')):
+        kinds = {child.kind for child in p.walk_preorder()}
+        number = spelling.replace("'", "")
+        try:
+            if K.INTEGER_LITERAL in kinds:
+                number = number.rstrip('ulUL')
+                return spelling, str(int(number, 0))
+            if K.FLOATING_LITERAL in kinds:
+                value = float(number.rstrip('fFlL'))
+                if math.isfinite(value):
+                    return spelling, repr(value)
+        except ValueError:
+            pass
+    reject(p, 'use a simple literal default')
+
+
+def free_type(t, c):
+    kind, hint = convert(t, c)
+    if hint.startswith('list['):
+        hint = '_List' + hint[4:]
+    return kind, hint
+
+
+def function(c):
+    """Build both the signature and a vectorcall wrapper from one public cursor."""
+    name = identifier(c)
+    params = list(c.get_arguments())
+    count = len(params)
+    names, hints, signature, values = [], [], [], []
+    required = count
+    for i, p in enumerate(params):
+        key = p.spelling
+        if not key.isascii() or not key.isidentifier() or keyword.iskeyword(key):
+            reject(p, 'expected a Python argument name')
+        kind, hint = free_type(p.type, p)
+        names.append(key)
+        default = literal(p)
+        value = argument(kind, f'args[{i}]')
+        if default:
+            required = min(required, i)
+            cpp, py = default
+            value = f'(n > {i} && args[{i}] ? {value} : static_cast<{kind}>({cpp}))'
+        hints.append(f'{key}: {hint}' + (f' = {py}' if default else ''))
+        signature.append(key + (f'={py}' if default else ''))
+        values.append(value)
+    result, hint = free_type(c.result_type, c)
+    stub = f"def {name}({', '.join(hints)}) -> {hint}: ..."
+    doc = json.dumps(name + '($module, /' + ''.join(', ' + s for s in signature) + ')\n--\n\n')
+    fn = 'pycpp_free_' + name
+    expr = f"(::{name})({', '.join(values)})"
+    body = expr + '; Py_RETURN_NONE;' if result == 'void' else f'return detail::to({expr});'
+    flags = 'METH_NOARGS'
+    args = 'PyObject*'
+    setup = ''
+    if count:
+        flags = 'METH_FASTCALL | METH_KEYWORDS'
+        args = 'PyObject* const* args, Py_ssize_t n, PyObject* kw'
+        check = f'n != {count}' if required == count else f'n < {required} || n > {count}'
+        keys = ', '.join(map(json.dumps, names))
+        setup = f"""
+        PyObject* ordered[{count}];
+        if (kw) {{
+            static constexpr const char* keys[] = {{{keys}}};
+            detail::keywords("{name}", args, n, kw, keys, {count}, {required}, ordered);
+            args = ordered;
+            n = {count};
+        }} else if ({check}) {{
+            detail::type_error("{name}() received the wrong number of arguments");
+        }}"""
+    code = f"""static PyObject* {fn}(PyObject*, {args}) {{
+    namespace detail = ::pycpp_detail;
+    try {{{setup}
+        {body}
+    }} catch (...) {{ return detail::translate(); }}
+}}
+"""
+    entry = f'{{"{name}", reinterpret_cast<PyCFunction>({fn}), {flags}, {doc}}}'
+    return stub, code, entry
+
+
+def emit(classes, functions):
+    stubs, code, installs, methods = [], [], [], []
+    for hint, wrapper, call in classes:
+        stubs.append(hint)
+        code.append(wrapper)
+        installs.append(f'        if ({call} < 0) return -1;')
+    for hint, wrapper, entry in functions:
+        stubs.append(hint)
+        code.append(wrapper)
+        methods.append(entry)
     stub = '\n'.join(stubs)
+    if '_List[' in stub:
+        stub = 'from typing import List as _List\n' + stub
     if '_Any]' in stub:
         stub = 'from typing import Any as _Any\n' + stub
     if '_Iterator[' in stub:
         stub = 'from typing import Iterator as _Iterator\n\n' + stub
+    methods.append('{nullptr, nullptr, 0, nullptr}')
     support = Path(__file__).with_suffix('.hpp').read_text()
-    registrations = '\n'.join(f'        if ({call} < 0) return -1;' for call in installs)
     cpp = support + '\n'.join(code) + """
+static PyMethodDef pycpp_functions[] = {
+    """ + ',\n    '.join(methods) + """
+};
 static int pycpp_register(PyObject* m) {
     try {
-""" + registrations + """
+""" + '\n'.join(installs) + """
         return 0;
     } catch (...) { pycpp_detail::translate(); return -1; }
 }
 """
     return stub, cpp
+
 
 
 MODULE = """
@@ -299,7 +413,7 @@ static PyModuleDef_Slot pycpp_exec[] = {
     {0, nullptr}
 };
 static PyModuleDef pycpp_module = {
-    PyModuleDef_HEAD_INIT, "_native", nullptr, 0, nullptr, pycpp_exec
+    PyModuleDef_HEAD_INIT, "_native", nullptr, 0, pycpp_functions, pycpp_exec
 };
 PyMODINIT_FUNC PyInit__native() { return PyModuleDef_Init(&pycpp_module); }
 """

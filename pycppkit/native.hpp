@@ -1,4 +1,4 @@
-// Embedded in bindings.cpp only for packages with native classes.
+// Embedded in bindings.cpp for functions and classes.
 #include "tools/pycpp.hpp"
 #include <iterator>
 #include <limits>
@@ -29,6 +29,39 @@ inline PyObject* translate(PyObject* key = nullptr) noexcept {
     PyErr_SetString(PyExc_TypeError, msg);
     throw PythonError{};
 }
+
+// Keyword values follow the positional values in the vectorcall argument array.
+// Keep the common positional path allocation-free, with no name lookup.
+[[gnu::noinline]] inline void keywords(const char* name, PyObject* const* args,
+        Py_ssize_t n, PyObject* kw, const char* const* keys, Py_ssize_t count,
+        Py_ssize_t required, PyObject** out) {
+    if (n > count) {
+        PyErr_Format(PyExc_TypeError, "%s() takes at most %zd arguments", name, count);
+        throw PythonError{};
+    }
+    for (Py_ssize_t i = 0; i < count; ++i) out[i] = i < n ? args[i] : nullptr;
+    for (Py_ssize_t j = 0; j < PyTuple_GET_SIZE(kw); ++j) {
+        PyObject* key = PyTuple_GET_ITEM(kw, j);
+        Py_ssize_t i = 0;
+        for (; i < count; ++i) {
+            if (PyUnicode_CompareWithASCIIString(key, keys[i]) == 0) break;
+            if (PyErr_Occurred()) throw PythonError{};
+        }
+        if (i == count || out[i]) {
+            PyErr_Format(PyExc_TypeError, "%s() got %s argument '%U'", name,
+                         i == count ? "an unexpected" : "multiple values for", key);
+            throw PythonError{};
+        }
+        out[i] = args[n + j];
+    }
+    for (Py_ssize_t i = 0; i < required; ++i) {
+        if (!out[i]) {
+            PyErr_Format(PyExc_TypeError, "%s() missing argument '%s'", name, keys[i]);
+            throw PythonError{};
+        }
+    }
+}
+
 
 template<class T> [[gnu::always_inline]] inline T integer(PyObject* obj) {
     static_assert(std::is_integral_v<T> && sizeof(T) <= sizeof(long long));
@@ -78,6 +111,7 @@ template<class T> T from(PyObject* obj) {
         if (!PyBool_Check(obj)) type_error("expected bool");
         return obj == Py_True;
     } else if constexpr (std::is_floating_point_v<T>) {
+        if (PyFloat_CheckExact(obj)) return static_cast<T>(PyFloat_AS_DOUBLE(obj));
         double x = PyFloat_AsDouble(obj);
         if (x == -1 && PyErr_Occurred()) throw PythonError{};
         return static_cast<T>(x);

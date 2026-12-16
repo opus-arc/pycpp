@@ -36,11 +36,37 @@ assert cpp.lerp(2, 6) == 4.0
 assert cpp.lerp(2, 6, 0.25) == 3.0
 ```
 
-## Native classes in 1.3
+## Native functions and inline definitions in 1.3.1
 
-Use a CLI reporting 1.3.0 or newer. The Homebrew formula can lag the main branch.
-Run `pycpp init` once for each existing development package after upgrading.
-Existing functions keep their keyword arguments, defaults and Python names.
+After upgrading, run `pycpp init` in the project once per managed package.
+Use the same path you used to create each package. Existing .cpp implementations
+keep working. You can also add this directly to `cpp/api.hpp`.
+
+```cpp
+inline double gain(double x, double scale = 0.5) noexcept {
+    return x * scale;
+}
+```
+
+```python
+import cpp
+
+assert cpp.gain(8) == 4
+assert cpp.gain(scale=0.25, x=8) == 2
+```
+
+Choose a single definition for each function. When moving a definition into a
+public header, remove its old declaration and .cpp body. A package with only
+`api.hpp` also works via `pycpp init --adopt`. A changed inline body triggers a
+rebuild on the next import in a fresh process. A stable interface keeps its
+stub unchanged. Clang decides which calls to inline inside the compiled module.
+For audio blocks or large loops, put the loop in C++ to reduce calls from Python.
+
+Measure calls with `python benchmarks/functions.py`. Add
+`--baseline /path/to/previous/pycpp` to compare against an older launcher
+and `--json results.json` to save all 31 timed rounds.
+
+## Native classes in 1.3
 
 A top-level class in `cpp/api.hpp` or `cpp/api_*.hpp` gets a CPython type and a matching
 `__init__.pyi` automatically. Put hot, short methods in the header for inlining.
@@ -164,6 +190,6 @@ Use `pycpp disable` to pause instead of removing the setup. Run `pycpp init` aga
 
 - Apple Silicon macOS with Homebrew, native CPython with development headers and recent Apple Command Line Tools or Xcode including libclang, clangd and the macOS SDK. The extension targets macOS 13 by default. Newer system APIs can require a newer target.
 - PyCharm 2025.2 or later with a bundled JBR compiler. The plugin builds locally against your installed IDE. Compatibility has been tested on PyCharm 2025.2.4 with Apple Clang 21, Python 3.11 and 3.14. Other IDE builds can require changes. Rerun init after an IDE or toolchain upgrade.
-- Homebrew supplies CMake, Ninja, a private Python 3.14 tool environment and [LSP4IJ](https://github.com/redhat-developer/lsp4ij) 0.30.2. The backend validates with libclang. Free functions use [litgen](https://github.com/pthom/litgen) and [pybind11](https://github.com/pybind/pybind11). Class stubs and native CPython slots come from the same declarations. Each dependency has its own license.
+- Homebrew supplies CMake, Ninja, a private Python 3.14 tool environment and [LSP4IJ](https://github.com/redhat-developer/lsp4ij) 0.30.2. Apple libclang provides the declarations for both Python stubs and CPython bindings. The [pybind11](https://github.com/pybind/pybind11) headers remain available for existing builds. Generated bindings use the Python C API directly. Each dependency has its own license.
 - With PyCpp installed, run `python -m unittest discover -s tests -v` for temporary-project tests. Set `PYCPP_BIN` to test another installed launcher.
 - To uninstall, clear any development projects you want to dismantle, run `brew uninstall pycpp`, and remove PyCpp for PyCharm in the IDE Plugins page. Keep LSP4IJ if you use it elsewhere.

@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opus-pycpp"
-version = "1.3.0"
+version = "1.3.1"
 requires-python = ">=3.11"
-description = "Local Apple Clang, litgen and Ninja helper for C++ packages in Python projects"
-dependencies = ["litgen==0.24.0", "pybind11==3.1.0", "clang==21.1.7"]
+description = "Local Apple Clang, CPython and Ninja helper for C++ packages in Python projects"
+dependencies = ["pybind11==3.1.0", "clang==21.1.7"]
 
 [project.scripts]
 pycpp = "pycppkit:main"

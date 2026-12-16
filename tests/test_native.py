@@ -104,6 +104,87 @@ public:
         for name in ('__getitem__','__setitem__','__delitem__','__iter__','__add__','__lt__','__eq__'):
             self.assertIn('def '+name+'(', self.stub.read_text())
 
+    def test_native_free_calls(self):
+        self.h.write_text(r"""
+#pragma once
+#include <string>
+#include <vector>
+#include <stdexcept>
+inline double affine(double x, double gain = 0.5, double offset = -1.) noexcept {
+    return x * gain + offset;
+}
+constexpr int answer() { return 42; }
+inline std::string label(const std::string& text = "钢琴") { return text; }
+inline void verify(bool ok = true) { if (!ok) throw std::invalid_argument("failed"); }
+inline unsigned short narrow(unsigned short x) { return x; }
+int scale(int amount, int factor = 2);
+inline std::vector<bool> echo(const std::vector<bool>& flags) { return flags; }
+class Sample { public: double eval(double x) { return affine(x); } };
+""")
+        self.c.write_text('#include "api.hpp"\nint scale(int amount, int factor) {return amount*factor;}\n')
+        (self.pkg/'api_extra.hpp').write_text('inline float gain(float x, float g=1.25f) {return x*g;}\n')
+        self.check(r"""
+            import unittest, inspect
+            raises = unittest.TestCase().assertRaises
+            assert inspect.isbuiltin(cpp.scale) and inspect.isbuiltin(cpp.affine)
+            assert str(inspect.signature(cpp.affine)) == "(x, gain=0.5, offset=-1.0)"
+            assert str(inspect.signature(cpp.answer)) == "()" and cpp.answer() == 42
+            assert cpp.scale(4) == 8 and cpp.scale(factor=3, amount=4) == 12
+            assert cpp.label() == "钢琴" and cpp.label(text="x\0y") == "x\0y"
+            assert cpp.echo(flags=[False, True]) == [False, True]
+            assert cpp.verify() is None and cpp.verify(ok=True) is None
+            assert cpp.gain(4) == 5 and cpp.Sample().eval(4) == cpp.affine(4) == 1
+            assert cpp.affine(4, offset=3) == cpp.affine(offset=3, x=4) == 5
+            assert cpp.affine(4, 0.25, offset=-1) == cpp.affine(4, .25, -1) == 0
+            with raises(TypeError): cpp.answer(1)
+            with raises(TypeError): cpp.affine()
+            with raises(TypeError): cpp.affine(4, 2, 1, 9)
+            with raises(TypeError): cpp.affine(1, 2, 3, 4, x=2)
+            with raises(TypeError): cpp.affine(4, x=1)
+            with raises(TypeError): cpp.affine(gain=4)
+            with raises(TypeError): cpp.affine(1, fake=2)
+            with raises(TypeError): cpp.affine("broken")
+            with raises(TypeError): cpp.verify(1)
+            with raises(ValueError): cpp.verify(False)
+            with raises(OverflowError): cpp.narrow(65536)
+            with raises(OverflowError): cpp.narrow(x=-1)
+            class Bad:
+                def __float__(self): raise LookupError("from Python")
+            with raises(LookupError): cpp.affine(Bad())
+            assert cpp.narrow(x=65535) == 65535 and cpp.affine(-1.) == -1.5
+        """)
+        self.assertIn('def affine(x: float, gain: float = 0.5, offset: float = -1.0) -> float:', self.stub.read_text())
+        code = (self.pkg / 'tools/cache/bindings.cpp').read_text()
+        self.assertNotIn('pybind11', code)
+        self.assertIn('METH_FASTCALL | METH_KEYWORDS', code)
+
+    def test_inline_refresh_and_rejection(self):
+        self.h.write_text('inline int value(int x=7) { return x+1; }\n')
+        self.check('assert cpp.value()==8')
+        before = self.stub.stat().st_mtime_ns
+        self.h.write_text('inline int value(int x=7) { return x+2; }\n')
+        self.check('assert cpp.value()==9')
+        self.assertEqual(self.stub.stat().st_mtime_ns, before)
+        for decl in ('inline int value(int x=7) { return unknown; }',
+                     'inline int value(int x=7) { return x;',
+                     'int value(int x) { return x; }',
+                     'inline int value(int x=1+2) { return x; }',
+                     'inline int value(int x) = delete;',
+                     'consteval int value(int x) { return x; }',
+                     'int value(int x); double value(double x);',
+                     'double* value();', 'void value(int, ...);'):
+            with self.subTest(decl=decl):
+                self.h.write_text(decl)
+                self.assertIn('api.hpp:', self.cmd(sys.executable, '-c', 'import cpp', fail=True))
+                self.assertEqual(self.stub.stat().st_mtime_ns, before)
+        self.h.write_text('inline int renamed(int x=8) { return x+2; }\n')
+        self.check('assert not hasattr(cpp, "value") and cpp.renamed()==10')
+        self.assertIn('renamed(x: int = 8)', self.stub.read_text())
+        self.h.write_text('#pragma once\n')
+        self.check('assert not hasattr(cpp, "renamed")')
+        self.assertNotIn('def ', self.stub.read_text())
+
+
     def test_mixed(self):
         self.h.write_text('#pragma once\n#include <vector>\n'
                           'std::vector<int> twice(std::vector<int> v, int factor = 2);\n')
