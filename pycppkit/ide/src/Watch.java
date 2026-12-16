@@ -65,6 +65,16 @@ public final class Watch implements Disposable, BulkFileListener {
 
     public void after(List<? extends VFileEvent> events) {
         for (var e : events) {
+            if (e instanceof VFileDeleteEvent || e instanceof VFileMoveEvent ||
+                    (e instanceof VFilePropertyChangeEvent r && r.isRename())) {
+                String old = e instanceof VFileMoveEvent m ? m.getOldPath()
+                    : e instanceof VFilePropertyChangeEvent r ? r.getOldPath() : e.getPath();
+                jobs.forEach((pkg, job) -> {
+                    if ((pkg.toString().equals(old) || pkg.toString().startsWith(old + "/")
+                            || old.equals(job.prefix + "tools/pycpp.json")) && !Bridge.enabled(pkg)
+                            && jobs.remove(pkg, job)) job.cancel();
+                });
+            }
             changed(e.getPath());
             if (e instanceof VFilePropertyChangeEvent r && r.isRename()) changed(r.getOldPath());
             if (e instanceof VFileMoveEvent m) changed(m.getOldPath());
@@ -116,7 +126,7 @@ public final class Watch implements Disposable, BulkFileListener {
                         cli = new String(Objects.requireNonNull(stream).readAllBytes(),
                                 java.nio.charset.StandardCharsets.UTF_8).strip();
                     }
-                    var pb = new ProcessBuilder(cli, "sync", "--package", pkg.getFileName().toString())
+                    var pb = new ProcessBuilder(cli, "sync", ".", "--package", pkg.getFileName().toString())
                             .directory(pkg.getParent().toFile()).redirectErrorStream(true);
                     pb.environment().remove("PYTHONPATH");
                     pb.environment().remove("PYTHONHOME");

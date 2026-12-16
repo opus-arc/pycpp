@@ -36,13 +36,46 @@ assert cpp.lerp(2, 6) == 4.0
 assert cpp.lerp(2, 6, 0.25) == 3.0
 ```
 
+## Several packages in one project
+
+Use the project root as your working directory. A path names the folder that should contain the package. A final component matching the package name is accepted too. These commands create two independent packages.
+
+```sh
+pycpp init piano
+pycpp init audio/cpp
+pycpp ls
+```
+
+Each package has its own public headers, generated types, tools and incremental build. PyCharm shows blue C++ and purple header icons for managed files. For a script at the root, give the two Python packages different local names.
+
+```python
+from piano import cpp as pitch
+from audio import cpp as mix
+
+print(pitch.lerp(2, 6), mix.lerp(10, 20))
+```
+
+When running a script directly beside a cpp folder, use the ordinary local import. When importing from the root, choose parent directory names that are valid Python identifiers and avoid names that shadow installed modules. The CLI makes no global changes to Python's search path. Use a fresh Python process after moving a package.
+
+```sh
+pycpp move audio/cpp effects --dry-run
+pycpp move audio/cpp effects
+pycpp ls
+pycpp pack effects/cpp
+pycpp clear piano/cpp --dry-run
+```
+
+The move places the whole package at `effects/cpp`. Update imports yourself. An existing destination, another project boundary, a symlink in the path or a busy build stops the move. Renames stay on one filesystem. The command refreshes the compilation database using the previous interpreter. Supply `--python` to select another one. Use a dot for the project root. The one-argument move selects the sole package. If several packages exist, use the relative source path from the listing. The same paths work with pack, sync, disable and clear. The package name is preserved.
+
+You can also enter a subdirectory and run init there. The nearest PyCharm project or Git working tree defines the boundary, with pyproject.toml and the current directory as fallbacks. Nested locations are remembered under ~/Library/Application Support/PyCpp/projects on this Mac. The list reads these records and top-level packages without a recursive project scan. After a manual directory rename or a project transfer, run init at the new location to register the development files again. A binary-only checkout needs no init.
+
 ## Daily use
 
 - Edit `api.hpp` or additional top-level `api_*.hpp` public headers. Put implementation code in any .cpp, .cc or .cxx under the package. CMake picks up new sources on the next build. The tools directory, dot paths and Python bytecode directories are reserved.
 - In a trusted PyCharm project, editing a public header or a tracked local include triggers an 800 ms debounce. The plugin saves just that document, refreshes the stub and generates bindings without compiling. It leaves global save settings and keymaps alone. On a header error it keeps the last usable stub. Look in the IDE status bar and `cpp/tools/cache/error.txt`.
 - Run, Debug and test as usual. The first import in each Python process checks for changes and builds if needed. An invalid interface or failed build stops the import. Restart long-lived Python consoles or kernels after edits. Debugging covers Python.
 - Keep `api.hpp` even when it contains zero declarations. Global, non-overloaded functions with named arguments are supported. Use scalar types, std::string and common std::vector types with simple literal defaults. Keep classes, templates, namespaces, pointers and conditional APIs behind a simple function. The header validator uses the package directory, selected C++ standard and Apple SDK. Extra CMake options for the implementation can go in `cpp/tools/options.cmake` on target `_native`.
-- Use `pycpp init --package native_cpp` for a name collision. Use the same `--package` on later commands. Use `--std 17` to select C++17 instead of C++20, or `--python /path/to/python` to set the initial compilation database. Runtime builds use the importing interpreter.
+- Use `pycpp init --package native_cpp` for a name collision. Select that package later by its full path or the same `--package` option. Use `--std 17` to select C++17 instead of C++20, or `--python /path/to/python` to set the initial compilation database. Runtime builds use the importing interpreter.
 
 ## Share with Python-only collaborators
 

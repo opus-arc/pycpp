@@ -200,7 +200,9 @@ def prepare(pkg, mode='load'):
             if mode == 'configure':
                 return
             if module and checked == inputs(pkg, checked):
-                spec = importlib.util.spec_from_file_location(pkg.name + '._native', module)
+                # a.cpp and b.cpp must not share a pybind11 module in the same interpreter.
+                package = (__package__ or '').rpartition('.')[0] or pkg.name
+                spec = importlib.util.spec_from_file_location(package + '._native', module)
                 native = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(native)
                 export(pkg, module)

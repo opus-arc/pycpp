@@ -8,7 +8,10 @@ import com.intellij.openapi.vfs.VirtualFile;
 import com.redhat.devtools.lsp4ij.*;
 import com.redhat.devtools.lsp4ij.server.*;
 import java.nio.file.*;
-import java.util.List;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
 import kotlin.Unit;
 import kotlin.coroutines.Continuation;
 
@@ -20,12 +23,47 @@ public final class Bridge implements LanguageServerFactory, DocumentMatcher, Pro
             && Files.isRegularFile(pkg.resolve("tools/pycpp.json"), LinkOption.NOFOLLOW_LINKS);
     }
 
-    private static Path root(VirtualFile f, Project p) {
+    // Walk only the opened file's parents. Use VFS markers for project-tree icons.
+    static Path root(VirtualFile f, Project p) {
         String base = p.getBasePath();
         if (base == null || !f.isInLocalFileSystem() || !f.getPath().startsWith(base + "/")) return null;
-        Path rel = Path.of(base).relativize(f.toNioPath());
-        if (rel.getNameCount() < 2 || rel.getName(1).toString().equals("tools")) return null;
-        return Path.of(base).resolve(rel.getName(0));
+        VirtualFile child = f;
+        for (var dir = f.getParent(); dir != null && !dir.getPath().equals(base); dir = dir.getParent()) {
+            if (dir.is(com.intellij.openapi.vfs.VFileProperty.SYMLINK)) return null;
+            var tools = dir.findChild("tools");
+            if (tools != null && tools.findChild("pycpp.json") != null && dir.findChild("__init__.py") != null) {
+                return child.equals(tools) ? null : dir.toNioPath();
+            }
+            child = dir;
+        }
+        return null;
+    }
+
+    // Same per-user location index as the CLI. No recursive traversal at IDE startup.
+    static Set<Path> packages(Project p) {
+        Set<Path> result = new LinkedHashSet<>();
+        if (p.getBasePath() == null) return result;
+        Path base = Path.of(p.getBasePath());
+        try (var dirs = Files.list(base)) {
+            dirs.filter(Bridge::enabled).forEach(result::add);
+        } catch (IOException ignored) {}
+        try {
+            byte[] key = MessageDigest.getInstance("SHA-256").digest(base.toString().getBytes(StandardCharsets.UTF_8));
+            Path index = Path.of(System.getProperty("user.home"), "Library/Application Support/PyCpp/projects",
+                                 HexFormat.of().formatHex(key));
+            if (!Files.isDirectory(index)) return result;
+            try (var entries = Files.list(index)) {
+                entries.filter(e -> Files.isRegularFile(e, LinkOption.NOFOLLOW_LINKS)).forEach(e -> {
+                    try {
+                        Path rel = Path.of(Files.readString(e));
+                        if (rel.isAbsolute() || !rel.normalize().equals(rel) || rel.startsWith("..")) return;
+                        Path pkg = base.resolve(rel);
+                        if (enabled(pkg) && pkg.toRealPath().equals(pkg)) result.add(pkg);
+                    } catch (IOException | InvalidPathException ignored) {}
+                });
+            }
+        } catch (IOException | java.security.NoSuchAlgorithmException ignored) {}
+        return result;
     }
 
     public boolean match(VirtualFile f, Project p) {
@@ -40,9 +78,7 @@ public final class Bridge implements LanguageServerFactory, DocumentMatcher, Pro
 
     public Object execute(Project p, Continuation<? super Unit> unused) {
         if (p.getBasePath() != null && TrustedProjects.isTrusted(p)) {
-            try (var dirs = Files.list(Path.of(p.getBasePath()))) {
-                dirs.filter(Bridge::enabled).forEach(pkg -> p.getService(Watch.class).attach(pkg));
-            } catch (java.io.IOException ignored) {}
+            for (Path pkg : packages(p)) p.getService(Watch.class).attach(pkg);
         }
         return Unit.INSTANCE;
     }

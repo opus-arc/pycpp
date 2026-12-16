@@ -69,7 +69,7 @@ def setup():
             raise ValueError('Unrecognized LSP4IJ installation. Check the PyCharm Plugins page.')
         key = hashlib.sha256((VERSION + data['buildNumber'] + str(cli) + digest(jars[0])).encode())
         for src in sorted(SOURCE.rglob('*')):
-            if src.suffix in ('.java', '.xml'):
+            if src.suffix in ('.java', '.xml', '.svg'):
                 key.update(src.read_bytes())
         signature = key.hexdigest().encode()
         if jar.exists() and digest(jar) != LEGACY:
@@ -92,6 +92,8 @@ def setup():
             z.writestr('META-INF/plugin.xml', descriptor)
             z.writestr('local/pycpp/command.txt', str(cli))
             z.writestr('local/pycpp/installation', signature)
+            for file in sorted((SOURCE/"icons").glob("*.svg")):
+                z.write(file, file.relative_to(SOURCE))
             for file in sorted(classes.rglob('*.class')):
                 z.write(file, file.relative_to(classes))
         if add_lsp:

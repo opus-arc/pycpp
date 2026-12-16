@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opus-pycpp"
-version = "1.1.0"
+version = "1.2.0"
 requires-python = ">=3.11"
 description = "Local Apple Clang, litgen and Ninja helper for C++ packages in Python projects"
 dependencies = ["litgen==0.24.0", "pybind11==3.1.0", "clang==21.1.7"]
@@ -13,4 +13,4 @@ dependencies = ["litgen==0.24.0", "pybind11==3.1.0", "clang==21.1.7"]
 pycpp = "pycppkit:main"
 
 [tool.setuptools.package-data]
-pycppkit = ["CMakeLists.txt", "ide/src/*.java", "ide/META-INF/plugin.xml"]
+pycppkit = ["CMakeLists.txt", "ide/src/*.java", "ide/icons/*.svg", "ide/META-INF/plugin.xml"]

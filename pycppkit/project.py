@@ -63,6 +63,7 @@ BRIDGE = {
     '.gitignore': IGNORE,
     '.clangd': 'CompileFlags:\n  CompilationDatabase: tools/cache/build\n',
 }
+RUNTIME_110 = '7b57b7000488e22791bc5730bae7de8195571a528ad6ee88b3012cd43bcf28aa'
 OLD_RUNTIME = 'bdd8afcb90d5ca48530afd962cfa46126c1532ad955084862258a756f7ac5dfc'
 OLD_CMAKE = '7ff3e0933762b31c9b0422ab91388cc9e318b7c802a9e8a5cc59935849e6b8a4'
 MANAGED = ('runtime.py', 'CMakeLists.txt')
@@ -97,7 +98,7 @@ def managed_file(path):
     return path.is_file() and not path.is_symlink() and (
         digest(path) == digest(template(path.name))
         or (path.name == 'CMakeLists.txt' and digest(path) == OLD_CMAKE)
-        or (path.name == 'runtime.py' and digest(path) == OLD_RUNTIME))
+        or (path.name == 'runtime.py' and digest(path) in (OLD_RUNTIME, RUNTIME_110)))
 
 
 def read_json(path):
@@ -214,7 +215,7 @@ def lock_for_clear(pkg):
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise ValueError('A build or sync is running. Retry clear after it finishes.') from None
+                raise ValueError('A build or sync is running. Retry after it finishes.') from None
             yield
     else:
         yield
