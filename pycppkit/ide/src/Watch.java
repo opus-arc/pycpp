@@ -170,7 +170,14 @@ public final class Watch implements Disposable, BulkFileListener {
                         return;
                     }
                     inputs = Set.copyOf(Files.readAllLines(tools.resolve("cache/inputs.txt")));
-                    LocalFileSystem.getInstance().refreshNioFiles(List.of((bridge ? tools : pkg).resolve("__init__.pyi")), true, false, null);
+                    // Atomic replacement can leave a clean, cached VFS entry until the
+                    // next window focus change. Refresh only this stub on our worker.
+                    Path stub = (bridge ? tools : pkg).resolve("__init__.pyi");
+                    VirtualFile cached = LocalFileSystem.getInstance().findFileByNioFile(stub);
+                    if (cached == null || cached.getTimeStamp() != Files.getLastModifiedTime(stub).toMillis()
+                            || cached.getLength() != Files.size(stub)) {
+                        VfsUtil.markDirtyAndRefresh(false, false, false, stub.toFile());
+                    }
                 } catch (Exception ex) { message("PyCpp · " + ex.getMessage()); }
             }
         }
