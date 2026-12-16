@@ -1,0 +1,137 @@
+package local.pycpp;
+
+import com.intellij.openapi.Disposable;
+import com.intellij.openapi.editor.Document;
+import com.intellij.openapi.editor.EditorFactory;
+import com.intellij.openapi.editor.event.DocumentEvent;
+import com.intellij.openapi.editor.event.DocumentListener;
+import com.intellij.openapi.fileEditor.FileDocumentManager;
+import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.project.Project;
+import com.intellij.openapi.vfs.*;
+import com.intellij.openapi.vfs.newvfs.BulkFileListener;
+import com.intellij.openapi.vfs.newvfs.events.*;
+import com.intellij.openapi.wm.StatusBar;
+import com.intellij.util.concurrency.AppExecutorUtil;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+
+public final class Watch implements Disposable, BulkFileListener {
+    private final Project project;
+    private volatile boolean closed;
+    private final Map<Document, ScheduledFuture<?>> pending = new ConcurrentHashMap<>();
+    private final Map<Path, Job> jobs = new ConcurrentHashMap<>();
+
+    public Watch(Project p) {
+        project = p;
+        ApplicationManager.getApplication().getMessageBus().connect(this)
+            .subscribe(VirtualFileManager.VFS_CHANGES, this);
+        // Only an enabled project creates a Watch. Do not change IDE-wide save settings.
+        EditorFactory.getInstance().getEventMulticaster().addDocumentListener(new DocumentListener() {
+            public void documentChanged(DocumentEvent event) {
+                Document d = event.getDocument();
+                VirtualFile f = FileDocumentManager.getInstance().getFile(d);
+                if (f == null || !f.isInLocalFileSystem()) return;
+                for (Job job : jobs.values()) {
+                    if (!job.accepts(f.getPath())) continue;
+                    long revision = d.getModificationStamp();
+                    var future = AppExecutorUtil.getAppScheduledExecutorService().schedule(() ->
+                        ApplicationManager.getApplication().invokeLater(() -> {
+                            if (closed || project.isDisposed() || revision != d.getModificationStamp()) return;
+                            pending.remove(d);
+                            var manager = FileDocumentManager.getInstance();
+                            if (manager.isDocumentUnsaved(d) && f.isValid() && job.accepts(f.getPath())
+                                    && Bridge.enabled(job.pkg)) {
+                                job.idleSave = true;
+                                try { manager.saveDocument(d); }
+                                finally { job.idleSave = false; }
+                            }
+                        }), 800, TimeUnit.MILLISECONDS);
+                    var previous = pending.put(d, future);
+                    if (previous != null) previous.cancel(false);
+                }
+            }
+        }, this);
+    }
+
+    public void attach(Path pkg) {
+        jobs.computeIfAbsent(pkg, dir -> {
+            Job job = new Job(dir);
+            job.schedule();
+            return job;
+        });
+    }
+
+    public void after(List<? extends VFileEvent> events) {
+        for (var e : events) {
+            changed(e.getPath());
+            if (e instanceof VFilePropertyChangeEvent r && r.isRename()) changed(r.getOldPath());
+            if (e instanceof VFileMoveEvent m) changed(m.getOldPath());
+        }
+    }
+
+    private void changed(String path) {
+        for (Job j : jobs.values()) if (j.accepts(path)) j.schedule();
+    }
+
+    public void dispose() {
+        closed = true;
+        pending.values().forEach(f -> f.cancel(false));
+        pending.clear();
+        jobs.values().forEach(Job::cancel);
+        jobs.clear();
+    }
+
+    private final class Job {
+        final Path pkg;
+        final String prefix;
+        volatile Set<String> inputs = Set.of("api.hpp");
+        ScheduledFuture<?> future;
+        volatile boolean idleSave;
+        boolean accepts(String path) {
+            if (!path.startsWith(prefix)) return false;
+            String n = path.substring(prefix.length());
+            return inputs.contains(n) || (n.startsWith("api_") && n.endsWith(".hpp")
+                    && !n.contains("/") && !n.contains("~"));
+        }
+        Job(Path p) { pkg = p; prefix = p + "/"; }
+        synchronized void cancel() { if (future != null) future.cancel(false); }
+        synchronized void schedule() {
+            cancel();
+            future = AppExecutorUtil.getAppScheduledExecutorService().schedule(this::sync, idleSave ? 0 : 800, TimeUnit.MILLISECONDS);
+        }
+        private void message(String text) {
+            ApplicationManager.getApplication().invokeLater(() -> {
+                if (!project.isDisposed()) StatusBar.Info.set(text, project);
+            });
+        }
+        private final Object gate = new Object();
+        void sync() {
+            synchronized (gate) {
+                if (closed || project.isDisposed() || !Bridge.enabled(pkg)) return;
+                try {
+                    String cli;
+                    try (var stream = Watch.class.getResourceAsStream("/local/pycpp/command.txt")) {
+                        cli = new String(Objects.requireNonNull(stream).readAllBytes(),
+                                java.nio.charset.StandardCharsets.UTF_8).strip();
+                    }
+                    var pb = new ProcessBuilder(cli, "sync", "--package", pkg.getFileName().toString())
+                            .directory(pkg.getParent().toFile()).redirectErrorStream(true);
+                    pb.environment().remove("PYTHONPATH");
+                    pb.environment().remove("PYTHONHOME");
+                    var child = pb.start();
+                    String result = new String(child.getInputStream().readAllBytes()).strip();
+                    int status = child.waitFor();
+                    if (closed || project.isDisposed() || !Bridge.enabled(pkg)) return;
+                    if (status != 0) {
+                        message("PyCpp · " + result.replace(prefix,"").lines().findFirst().orElse("see tools/cache/error.txt"));
+                        return;
+                    }
+                    inputs = Set.copyOf(Files.readAllLines(pkg.resolve("tools/cache/inputs.txt")));
+                    LocalFileSystem.getInstance().refreshNioFiles(List.of(pkg.resolve("__init__.pyi")), true, false, null);
+                } catch (Exception ex) { message("PyCpp · " + ex.getMessage()); }
+            }
+        }
+    }
+}

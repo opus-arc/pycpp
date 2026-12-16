@@ -1,0 +1,23 @@
+<idea-plugin>
+  <id>dev.opusarc.pycpp</id>
+  <name>PyCpp for PyCharm</name>
+  <vendor>Opus Arc</vendor>
+  <version>1.1.0</version>
+  <idea-version since-build="BUILD_BRANCH" until-build="BUILD_BRANCH.*"/>
+  <depends>com.intellij.modules.platform</depends>
+  <depends>com.redhat.devtools.lsp4ij</depends>
+  <description>Apple clangd and debounced header sync only in locally enabled PyCpp packages.</description>
+  <extensions defaultExtensionNs="com.redhat.devtools.lsp4ij">
+    <server id="pycpp.clangd" name="Clangd (PyCpp)" factoryClass="local.pycpp.Bridge" lastDocumentDisconnectedTimeout="20"/>
+    <fileNamePatternMapping patterns="*.cpp;*.cc;*.cxx;*.hpp;*.h;*.hh;*.hxx;*.inl;*.ipp"
+        languageId="cpp" serverId="pycpp.clangd" documentMatcher="local.pycpp.Bridge"/>
+  </extensions>
+  <extensions defaultExtensionNs="com.intellij">
+    <directoryIndexExcludePolicy implementation="local.pycpp.Exclude"/>
+    <postStartupActivity implementation="local.pycpp.Bridge"/>
+    <projectService serviceImplementation="local.pycpp.Watch"/>
+  </extensions>
+  <projectListeners>
+    <listener class="local.pycpp.Bridge" topic="com.intellij.openapi.fileEditor.FileEditorManagerListener"/>
+  </projectListeners>
+</idea-plugin>
