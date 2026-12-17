@@ -25,6 +25,72 @@ class Project(unittest.TestCase):
     def init(self, *extra, **kwargs):
         return self.call(CLI, 'init', '--no-ide', '--python', sys.executable, *extra, **kwargs)
 
+    def test_four_spaces_and_user_format_overrides(self):
+        self.init('classic', '--package', 'cpp')
+        self.call(CLI, 'init', 'math_api', '--no-ide', '--python', sys.executable)
+        named = self.root/'math_api'
+        legacy = self.root/'classic/cpp'
+        style = named/'.clang-format'
+        self.assertEqual(style.read_bytes(), (legacy/'.clang-format').read_bytes())
+        original = style.stat().st_mtime_ns
+        self.call(CLI, 'init', 'math_api', '--no-ide', '--python', sys.executable)
+        self.assertEqual(style.stat().st_mtime_ns, original)
+        source = 'class A { public: int f(int n) { if(n) { ++n; n*=2; } return n; } };\n'
+        for pkg in (named, legacy):
+            (pkg/'src').mkdir()
+            for ext in ('cpp', 'cc', 'hpp', 'h'):
+                path = pkg/'src'/('sample.'+ext)
+                path.write_text(source)
+                formatted = self.call('/usr/bin/xcrun', 'clang-format', '-style=file', str(path))
+                self.assertIn('\npublic:\n    int f(int n) {\n        if (n) {\n            ++n;', formatted)
+                self.assertNotIn('\t', formatted)
+        style.write_text('IndentWidth: 6\n')
+        self.call(CLI, 'init', 'math_api', '--no-ide', '--python', sys.executable)
+        self.call(CLI, 'clear', 'math_api')
+        self.assertEqual(style.read_text(), 'IndentWidth: 6\n')
+        self.call(CLI, 'clear', 'classic/cpp')
+        self.assertFalse((legacy/'.clang-format').exists())
+
+    def test_format_inheritance_move_and_clear(self):
+        (self.root/'.idea').mkdir()
+        parent = self.root/'engine'
+        parent.mkdir()
+        custom = parent/'_clang-format'
+        custom.write_text('IndentWidth: 3\n')
+        self.init('engine', '--package', 'cpp')
+        pkg = parent/'cpp'
+        self.assertFalse((pkg/'.clang-format').exists())
+        self.call(CLI, 'move', 'engine/cpp', 'local', '--no-ide')
+        self.assertTrue((self.root/'local/cpp/.clang-format').is_file())
+        self.call(CLI, 'move', 'local/cpp', 'engine', '--no-ide')
+        self.assertFalse((pkg/'.clang-format').exists())
+        self.call(CLI, 'clear', 'engine/cpp')
+        self.assertEqual(custom.read_text(), 'IndentWidth: 3\n')
+        # A user file with identical text is not ours to delete.
+        self.init()
+        default = (self.cpp/'.clang-format').read_bytes()
+        self.call(CLI, 'clear', 'cpp')
+        self.assertFalse(self.cpp.exists())
+        other = self.root/'existing'
+        other.mkdir()
+        (other/'.clang-format').write_bytes(default)
+        self.call(CLI, 'init', 'existing', '--no-ide', '--python', sys.executable)
+        self.call(CLI, 'clear', 'existing')
+        self.assertEqual((other/'.clang-format').read_bytes(), default)
+
+    def test_format_link_and_new_parent_policy(self):
+        self.init()
+        custom = self.root/'.clang-format'
+        custom.write_text('IndentWidth: 7\n')
+        self.init()
+        local = self.cpp/'.clang-format'
+        self.assertFalse(local.exists())
+        local.symlink_to(custom)
+        self.init()
+        self.call(CLI, 'clear')
+        self.assertTrue(local.is_symlink())
+        self.assertEqual(custom.read_text(), 'IndentWidth: 7\n')
+
     def test_wrong_directory(self):
         (self.root/'unrelated.py').write_text('print(42)')
         self.init()

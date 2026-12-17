@@ -9,6 +9,7 @@ import tempfile
 import zipfile
 
 from . import VERSION, tool_prefix
+from .project import FORMAT
 from .runtime import digest, write
 
 SOURCE = Path(__file__).with_name('ide')
@@ -71,6 +72,7 @@ def setup():
         for src in sorted(SOURCE.rglob('*')):
             if src.suffix in ('.java', '.xml', '.svg'):
                 key.update(src.read_bytes())
+        key.update(FORMAT.encode())
         signature = key.hexdigest().encode()
         if jar.exists() and digest(jar) != LEGACY:
             try:
@@ -92,6 +94,7 @@ def setup():
             z.writestr('META-INF/plugin.xml', descriptor)
             z.writestr('local/pycpp/command.txt', str(cli))
             z.writestr('local/pycpp/installation', signature)
+            z.writestr('local/pycpp/default-format.txt', FORMAT)
             for file in sorted((SOURCE/"icons").glob("*.svg")):
                 z.write(file, file.relative_to(SOURCE))
             for file in sorted(classes.rglob('*.class')):

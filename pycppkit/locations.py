@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 
-from .project import OWNER, build_output, check_paths, lock_for_clear, read_json, template, validate_init
+from .project import OWNER, build_output, check_paths, lock_for_clear, read_json, refresh_format, template, validate_init
 from .runtime import BRIDGE_HEADER, tools_dir, write
 
 
@@ -258,6 +258,7 @@ def move(root, src, target, opts):
             # Migrate the verified 1.1 loader so moved packages can coexist in one process.
             write(target/tools.name/'runtime.py', template('runtime.py').read_bytes())
             remember(root, target)
+            refresh_format(target)
             forget(root, src)
         except BaseException:
             rename_exclusive(target, src)

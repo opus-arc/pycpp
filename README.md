@@ -54,7 +54,7 @@ assert example.lerp(2, 6) == 4.0
 - The bridge itself and the package headers it directly includes form the Python interface. Include each public header explicitly. Indirect includes stay private. Use normal C++ include guards or `#pragma once`.
 - Organize implementation files anywhere inside the package. CMake picks up every `.cpp`, `.cc` and `.cxx` at the next import, even for private code. Include headers only. Keep unrelated targets and standalone tests outside the package.
 - Deleting the bridge gives an empty API and detaches implementation files from the build. Recreate it to resume. In contrast, a missing included header or a syntax error keeps the last good signatures and blocks a stale import. Fix the reported line and use a fresh process.
-- The project view groups generated files under `_pycpp/`. Three small files remain on disk at package level. Python uses `__init__.py` to re-export the API, clangd finds the compilation database through `.clangd`, and Git uses `.gitignore` for sharing. The plugin filters generated entries in the PyCharm project tree. Stubs stay indexed.
+- The project view groups generated files under `_pycpp/`. A few small files remain on disk at package level. Python uses `__init__.py` to re-export the API, clangd finds the compilation database through `.clangd`, and Git uses `.gitignore` for sharing. The plugin filters generated entries in the PyCharm project tree. Stubs stay indexed.
 - Run `pycpp init example` again to refresh an existing package. A source directory with its own bridge can be adopted directly. For an existing C++ directory without a bridge, use `pycpp init example --adopt` and fill in the new bridge. Existing Python entry points and unknown tool directories are protected.
 
 ## Classic packages
@@ -195,6 +195,24 @@ refreshes the compilation database using the previous interpreter. Supply
 
 
 You can also enter a subdirectory and run init there. The nearest PyCharm project or Git working tree defines the boundary, with pyproject.toml and the current directory as fallbacks. Nested locations are remembered under ~/Library/Application Support/PyCpp/projects on this Mac. The list reads these records and top-level packages without a recursive project scan. After a manual directory rename or a project transfer, run init at the new location to register the development files again. A binary-only checkout needs no init.
+
+## C++ formatting in 1.4.2
+
+PyCharm's **Reformat Code** action and clangd use four spaces per indent
+level by default. Pressing Enter between paired braces keeps the caret
+on the indented line inside the block. These defaults apply to managed
+C++ files. Python formatting, IDE keymaps and other projects are unchanged.
+
+When neither the package nor its ancestors provide a `.clang-format` or
+`_clang-format`, init creates a small `.clang-format` in the package. PyCharm
+filters the unmodified default in the project view. Customize that file
+on disk or use a more specific style under a source directory. If a parent
+later adopts a style, rerun the original init command. Init and move remove
+only an unchanged PyCpp fallback when they find an inherited policy.
+Custom formatting files survive clear.
+
+After upgrading, rerun init for each existing package to pick up the default.
+Restart PyCharm once if the plugin was updated while the IDE was open.
 
 ## Daily use
 

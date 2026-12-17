@@ -14,7 +14,7 @@ from .project import ENTRY, PUBLIC_ENTRY, clear, check_paths, install_files, mat
 from .runtime import digest, outputs, prepare, tools_dir
 from .locations import destination, forget, import_hint, initialization, list_packages, locate, move, project_root, remember
 
-VERSION = '1.4.1'
+VERSION = '1.4.2'
 
 
 def output(*cmd):

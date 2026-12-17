@@ -58,6 +58,13 @@ double lerp(double a, double b, double t) {
 }
 ''',
 }
+FORMAT = '''# PyCpp default. Customize here to keep a package-specific style.
+BasedOnStyle: LLVM
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+AccessModifierOffset: -4
+'''
 BRIDGE = {
     '__init__.py': ENTRY,
     '.gitignore': IGNORE,
@@ -201,7 +208,7 @@ def validate_init(pkg, adopt, bridge=False):
                 (pkg/name).exists() for name in ('__init__.py', '.gitignore')):
             raise ValueError(f'Existing Python entry, Git rules or _pycpp contents at {pkg}. No changes made.')
         if not (adopt or (pkg/BRIDGE_HEADER).is_file()) and any(
-                f.name not in ('_pycpp', '.DS_Store') for f in pkg.iterdir()):
+                f.name not in ('_pycpp', '.DS_Store', '.clang-format', '_clang-format', '.editorconfig') for f in pkg.iterdir()):
             raise ValueError(f'Existing files at {pkg}. Use --adopt for your C++ source folder.')
         return 'adopt' if (pkg/BRIDGE_HEADER).is_file() else 'new'
     if (pkg/'.gitignore').is_symlink():
@@ -223,6 +230,29 @@ def validate_init(pkg, adopt, bridge=False):
                         for n in ('tools', '__init__.py', '__init__.pyi'))):
         return 'adopt'
     raise ValueError(f'Will not overwrite {pkg}. Use --package native_cpp, or --adopt for an existing api.hpp.')
+
+
+def refresh_format(pkg):
+    """Install a fallback only where clang-format would otherwise use LLVM defaults."""
+    marker = tools_dir(pkg)/'cache/owner.json'
+    receipt = read_json(marker)
+    if receipt.get('owner') != OWNER:
+        return
+    style = pkg/'.clang-format'
+    owned = style.name in receipt['bridge']
+    # clang-format also accepts _clang-format. Never replace a user file or link.
+    custom = any(os.path.lexists(d/name) for d in (pkg, *pkg.parents)
+                 for name in ('.clang-format', '_clang-format') if d/name != style)
+    if owned and matches(style, FORMAT) and custom:
+        style.unlink()
+    if not custom and not os.path.lexists(style):
+        with style.open('x') as f:
+            f.write(FORMAT)
+        if not owned:
+            receipt['bridge'].append(style.name)
+    elif owned and not matches(style, FORMAT):
+        receipt['bridge'].remove(style.name)
+    write(marker, json.dumps(receipt, sort_keys=True))
 
 
 def install_files(pkg, kind, cfg, bridge=False):
@@ -261,6 +291,7 @@ def install_files(pkg, kind, cfg, bridge=False):
     write(tools/'pycpp.json', json.dumps(cfg, indent=2, sort_keys=True))
     receipt['config'] = digest(tools/'pycpp.json')
     write(marker, json.dumps(receipt, sort_keys=True))
+    refresh_format(pkg)
 
 
 def build_output(path):
@@ -322,6 +353,8 @@ def clear(pkg, dry_run=False, keep_sources=False):
         for name, text in entries.items():
             if (not current or name in receipt['bridge']) and matches(pkg/name, text):
                 remove.add(pkg/name)
+        if current and '.clang-format' in receipt['bridge'] and matches(pkg/'.clang-format', FORMAT):
+            remove.add(pkg/'.clang-format')
         if not current:
             for name, old in (('__init__.py', OLD_ENTRY), ('.gitignore', OLD_IGNORE)):
                 if matches(pkg/name, old):
