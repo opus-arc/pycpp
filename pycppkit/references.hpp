@@ -44,6 +44,23 @@ template<class Owner, auto Lookup, size_t Slot> struct KeyRef {
             PyErr_SetObject(PyExc_KeyError, arg);
             return nullptr;
         }
+        return wrap(owner, key);
+    }
+    // A selector's arguments (e.g. a position) need not identify the child.
+    // Read its stable key once and check that the owner resolves the same object.
+    template<class Child> static PyObject* from_pointer(PyObject* owner, Child* child) {
+        if (!child) {
+            PyErr_SetString(PyExc_ReferenceError, "method returned a null child");
+            return nullptr;
+        }
+        const int key = child->key;
+        if (find(owner, key) != child) {
+            PyErr_Format(PyExc_ReferenceError, "returned child does not match owner lookup for key %d", key);
+            return nullptr;
+        }
+        return wrap(owner, key);
+    }
+    static PyObject* wrap(PyObject* owner, int key) {
         auto* type = type_of(owner);
         auto* ref = reinterpret_cast<KeyRef*>(type->tp_alloc(type, 0));
         if (!ref) return nullptr;

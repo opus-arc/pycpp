@@ -132,7 +132,7 @@ the owner header through the bridge.
 ```cpp
 // track.hpp
 #pragma once
-struct Track { double gain; };
+struct Track { int key; double gain; };
 ```
 
 ```cpp
@@ -142,12 +142,18 @@ struct Track { double gain; };
 #include <unordered_map>
 
 class Mixer {
-    std::unordered_map<int, Track> tracks{{3, {0.5}}};
+    std::unordered_map<int, Track> tracks{{3, {3, 0.5}}};
 public:
     [[clang::annotate("pycpp:lookup")]]
     Track* track(int key) {
         auto it = tracks.find(key);
         return it == tracks.end() ? nullptr : &it->second;
+    }
+    Track* loudest() {
+        Track* best = nullptr;
+        for (auto& [key, t] : tracks)
+            if (!best || t.gain > best->gain) best = &t;
+        return best;
     }
     double gain(const Track* t) const { return t->gain; }
     void set_gain(Track* t, double level) { t->gain = level; }
@@ -160,6 +166,7 @@ import cpp
 mixer = cpp.Mixer()
 track = mixer.track(3)
 assert isinstance(track, cpp.MixerTrackRef) and track.key == 3
+assert mixer.loudest().key == track.key
 mixer.set_gain(track, 0.75)
 assert mixer.gain(track) == 0.75
 mixer.remove(3)
@@ -172,6 +179,15 @@ The generated reference keeps the owner alive and exposes a read-only
 `TypeError`. A reference from another instance of the same owner class raises
 `ValueError`. A key that has disappeared raises `ReferenceError` when used.
 
+Since 1.4.7, other instance methods such as `loudest()` can also return a
+borrowed `T*` when the owner declares a lookup for `T` and the child has a
+public `int key` field. A positional accessor can use the same mechanism.
+PyCpp reads the key from the returned object and verifies that the owner's
+lookup returns that exact object. A null or mismatched result raises
+`ReferenceError`. The child must be alive and readable until this check
+finishes. Only the stable lookup takes the `pycpp:lookup` annotation.
+The lookup alone and pointer arguments do not require a key field.
+
 The annotated method must return a mutable class or struct pointer for a
 live key and `nullptr` for a missing one. Keep the lookup side-effect free.
 PyCpp runs it again for each pointer argument after converting all ordinary
@@ -181,9 +197,9 @@ invalidate pointers during that call. Never delete a borrowed object through
 a reference or retain its address beyond the call. Reusing a key would let
 an old reference select a different object. PyCpp cannot detect such reuse.
 
-Use `T*` or `const T*` on ordinary instance methods of that same owner.
-Constructors, free functions, arbitrary pointer return values and ownership
-transfer are outside this interface. Child fields remain private to C++.
+Use `T*` or `const T*` for arguments on ordinary instance methods of that
+same owner. Constructors, free functions, unregistered pointer results and
+ownership transfer are outside this interface. Only the key is visible in Python.
 Reuse the reference in a loop to avoid a second lookup and a Python allocation
 per call. A method that takes a key directly remains useful when you already
 have that key.

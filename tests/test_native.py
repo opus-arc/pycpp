@@ -226,18 +226,71 @@ public:
         self.assertIn('def item(self, key: int, /) -> RackItemRef', stub)
         self.assertIn('def mix(self, entry: RackItemRef, output: RackChannelRef, /) -> float', stub)
 
+    def test_child_pointer_results(self):
+        (self.pkg/'objects.hpp').write_text('struct Entry { int key; int value; };\n')
+        self.h.write_text("""
+#include "objects.hpp"
+#include <vector>
+class Playlist {
+    std::vector<Entry> items{{12, 20}, {45, 30}};
+    Entry unrelated{45, 99};
+public:
+    Entry* at(int pos) { return &items.at(pos); }
+    Entry* first() { return items.empty() ? nullptr : &items.front(); }
+    Entry* other() { return &unrelated; }
+    Entry* bump(Entry* entry, int amount) { entry->value += amount; return entry; }
+    int read(const Entry* entry) const { return entry->value; }
+    void pop_front() { items.erase(items.begin()); }
+    [[clang::annotate("pycpp:lookup")]]
+    Entry* by_key(int key) {
+        for (auto& entry : items) if (entry.key == key) return &entry;
+        return nullptr;
+    }
+};
+""")
+        self.check("""
+            import gc, unittest
+            raises = unittest.TestCase().assertRaises
+            p = cpp.Playlist()
+            before = sys.getrefcount(p)
+            item = p.at(1)
+            assert type(item) is cpp.PlaylistEntryRef and item.key == 45
+            assert p.read(p.bump(item, 2)) == 32
+            with raises(IndexError): p.at(2)
+            with raises(ReferenceError): p.other()
+            with raises(ValueError): cpp.Playlist().read(item)
+            p.pop_front()
+            assert p.first().key == p.at(0).key == item.key
+            assert p.read(item) == p.read(p.by_key(45)) == 32
+            class Remove:
+                def __index__(self):
+                    p.pop_front()
+                    return 1
+            with raises(ReferenceError): p.bump(item, Remove())
+            with raises(ReferenceError): p.read(item)
+            with raises(ReferenceError): p.first()
+            del item
+            gc.collect()
+            assert sys.getrefcount(p) == before
+        """)
+        stub = self.stub.read_text()
+        self.assertIn('def at(self, pos: int, /) -> PlaylistEntryRef', stub)
+        self.assertIn('def bump(self, entry: PlaylistEntryRef, amount: int, /) -> PlaylistEntryRef', stub)
+
     def test_invalid_references(self):
         (self.pkg/'objects.hpp').write_text('struct Item {};\n')
         marker = '[[clang::annotate("pycpp:lookup")]] '
         before = self.stub.read_text()
         for decl, error in [
             ('void use(Item* item);', 'pycpp:lookup'),
-            ('Item* raw();', 'unsupported type'),
+            ('Item* raw();', 'pycpp:lookup'),
             (marker + 'Item* by_name(double key);', 'pycpp:lookup requires'),
             (marker + 'const Item* by_id(int key);', 'pycpp:lookup requires'),
             (marker + 'int* by_id(int key);', 'pycpp:lookup requires'),
             (marker + 'Item* a(int k);' + marker + 'Item* b(int k);', 'duplicate reference'),
             (marker + 'Item* a(int k); Rack(Item* item);', 'ordinary instance methods'),
+            (marker + 'Item* a(int k); Item* first();', 'public int key'),
+            (marker + 'Item* a(int k); const Item* first();', 'const pointer'),
         ]:
             self.h.write_text('#include "objects.hpp"\nstruct Rack { ' + decl + ' };\n')
             self.assertIn(error, self.cmd(CLI, 'sync', fail=True))

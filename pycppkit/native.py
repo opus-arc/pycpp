@@ -109,6 +109,30 @@ def lookup_types(owner, offset):
     return lookups
 
 
+def result_lookup(m, lookups):
+    """Only a registered owner can turn a returned child into a reference."""
+    if m.kind != K.CXX_METHOD:
+        return None
+    child = pointer_target(m.result_type)
+    if child is None:
+        return None
+    ref = lookups.get(child.get_usr())
+    if not ref:
+        reject(m, f'unsupported type {m.result_type.spelling!r}. Returning a child requires a stable '
+                  f'[[clang::annotate("pycpp:lookup")]] {child.spelling}* lookup(int key) '
+                  'on the owner. Keep internal helpers private')
+    if ref.name == m.spelling:
+        return ref
+    if m.result_type.get_canonical().get_pointee().is_const_qualified():
+        reject(m, 'cannot expose a const pointer as a mutable reference')
+    definition = child.get_definition() or child
+    if not any(f.kind == K.FIELD_DECL and f.spelling == 'key' and
+               f.access_specifier == Access.PUBLIC and f.type.get_canonical().kind == TypeKind.INT
+               for f in definition.get_children()):
+        reject(m, f'returning {child.spelling}* requires a public int key field on {child.spelling}')
+    return ref
+
+
 @dataclass
 class Method:
     source: object
@@ -135,7 +159,7 @@ class Method:
             sig = 'PyObject* const* args, Py_ssize_t n'
             check = f'if (n != {count}) detail::type_error("{self.name} expects {count} arguments");'
             items = [f'args[{i}]' for i in range(count)]
-        if isinstance(self.result, Lookup):
+        if isinstance(self.result, Lookup) and self.name == self.result.name:
             body = f'return {self.result.cpp}::make(self, arg);'
         else:
             if any(isinstance(kind, Lookup) for _, kind, _ in self.args):
@@ -152,7 +176,10 @@ class Method:
             else:
                 params = self.unpack(items)
             expr = f'B::get(self).{self.source.spelling}({params})'
-            body = expr + '; Py_RETURN_NONE;' if self.result == 'void' else f'return detail::to({expr});'
+            if isinstance(self.result, Lookup):
+                body = f'return {self.result.cpp}::from_pointer(self, {expr});'
+            else:
+                body = expr + '; Py_RETURN_NONE;' if self.result == 'void' else f'return detail::to({expr});'
         key = '(n ? args[0] : nullptr)' if count > 1 else ('arg' if count else '')
         fn = f'call_{self.name}'
         code = f"""static PyObject* {fn}(PyObject* self, {sig}) {{
@@ -224,7 +251,7 @@ def describe(c, offset):
                 args.append((arg, name, 'object' if n == '__eq__' else repr(name)))
             else:
                 args.append((arg, *convert(p.type, p)))
-        ref = next((r for r in lookups.values() if r.name == n), None)
+        ref = result_lookup(m, lookups)
         if ref or any(isinstance(t, Lookup) for _, t, _ in args):
             if n.startswith('_') or n in ('set', 'erase', 'size', 'str', 'repr', 'keys', 'values'):
                 reject(m, 'references are only supported on ordinary instance methods')

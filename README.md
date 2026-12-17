@@ -154,6 +154,9 @@ Since 1.4.5, a class can expose [borrowed objects](NATIVE.md#borrowed-objects)
 through a stable integer key. For example, `mixer.set_gain(track, 0.5)` accepts a
 track reference returned by that mixer. PyCpp checks the type, the owner and
 whether the track still exists before passing a C++ pointer.
+Since 1.4.7, an accessor such as `playlist.at(i)` can return the same kind of
+reference. The child supplies a stable `int key` so the reference follows the
+original item when its position changes.
 
 See [class mappings and constraints](NATIVE.md), the [stable-ID chain](examples/chain/cpp/api.hpp)
 and [two integer containers](examples/containers/cpp/api.hpp). To build disposable copies and run
