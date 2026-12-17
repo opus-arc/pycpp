@@ -19,6 +19,12 @@ import java.util.Set;
 public final class BlockCaret implements EnterHandlerDelegate {
     private static final Set<String> CPP = Set.of("cpp", "cc", "cxx", "h", "hpp", "hh", "hxx", "ipp", "inl");
 
+    private static boolean enabled(PsiFile file) {
+        var vf = file.getVirtualFile();
+        return vf != null && vf.getExtension() != null && CPP.contains(vf.getExtension())
+            && Bridge.root(vf, file.getProject()) != null && TrustedProjects.isTrusted(file.getProject());
+    }
+
     @Override public Result preprocessEnter(PsiFile file, Editor editor, Ref<Integer> offset,
             Ref<Integer> advance, DataContext context, EditorActionHandler original) {
         Document doc = editor.getDocument();
@@ -26,11 +32,7 @@ public final class BlockCaret implements EnterHandlerDelegate {
         if (at < 1 || at >= doc.getTextLength() || doc.getCharsSequence().charAt(at - 1) != '{'
                 || doc.getCharsSequence().charAt(at) != '}' || editor.getCaretModel().getCaretCount() != 1
                 || editor.getSelectionModel().hasSelection()) return Result.Continue;
-        var vf = file.getVirtualFile();
-        if (vf == null || vf.getExtension() == null || !CPP.contains(vf.getExtension())
-                || Bridge.root(vf, file.getProject()) == null || !TrustedProjects.isTrusted(file.getProject())) {
-            return Result.Continue;
-        }
+        if (!enabled(file)) return Result.Continue;
         int line = doc.getLineNumber(at);
         // Finish before the next keystroke, after all other Enter handlers.
         // The formatter can also add spaces *before* the opening brace, so
@@ -46,6 +48,27 @@ public final class BlockCaret implements EnterHandlerDelegate {
             }
         });
         return Result.Continue;
+    }
+
+    // clangd can join a deliberately split signature while formatting the
+    // newline after a comma. Preserve that one continuation before LSP4IJ runs.
+    @Override public Result postProcessEnter(PsiFile file, Editor editor, DataContext context) {
+        var caret = editor.getCaretModel();
+        if (caret.getCaretCount() != 1 || editor.getSelectionModel().hasSelection()) return Result.Continue;
+        Document doc = editor.getDocument();
+        int line = doc.getLineNumber(caret.getOffset());
+        if (line < 2) return Result.Continue;
+        CharSequence text = doc.getCharsSequence();
+        int start = doc.getLineStartOffset(line), end = doc.getLineEndOffset(line);
+        int comma = start - 2;
+        while (comma >= 0 && (text.charAt(comma) == ' ' || text.charAt(comma) == '\t')) --comma;
+        if (comma < 0 || text.charAt(comma) != ',' || !enabled(file)) return Result.Continue;
+        String indent = WrappedArguments.indent(line,
+            n -> text.subSequence(doc.getLineStartOffset(n), doc.getLineEndOffset(n)).toString());
+        if (indent == null) return Result.Continue;
+        if (!indent.contentEquals(text.subSequence(start, end))) doc.replaceString(start, end, indent);
+        caret.moveToOffset(start + indent.length());
+        return Result.Stop;
     }
 
     private static void restore(Editor editor, int line) {

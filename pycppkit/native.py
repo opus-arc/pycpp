@@ -8,10 +8,10 @@ from pathlib import Path
 
 from clang.cindex import AccessSpecifier as Access, CursorKind as K, RefQualifierKind, TokenKind, TypeKind
 
-INTEGERS = {'int', 'long', 'long long', 'short', 'unsigned int', 'unsigned long',
+INTEGERS = {'char', 'int', 'long', 'long long', 'short', 'unsigned int', 'unsigned long',
             'unsigned long long', 'unsigned short', 'signed char', 'unsigned char'}
 SCALARS = {**dict.fromkeys(INTEGERS, 'int'), 'void': 'None', 'float': 'float',
-           'double': 'float', 'bool': 'bool', 'std::string': 'str', 'pycpp::Int': 'int'}
+           'double': 'float', 'long double': 'float', 'bool': 'bool', 'std::string': 'str', 'pycpp::Int': 'int'}
 OPERATORS = {'operator[]': '__getitem__', 'operator+': '__add__',
              'operator==': '__eq__', 'operator<': '__lt__'}
 
@@ -28,40 +28,52 @@ def identifier(c):
     return n
 
 
-def scalar(t, c):
-    name = t.spelling.removeprefix('const ')
-    if name not in SCALARS:
-        name = t.get_canonical().spelling.removeprefix('const ')
-    if name not in SCALARS:
-        reject(c, f'unsupported type {t.spelling!r}')
-    return name, SCALARS[name]
-
-
-def pair_or_scalar(t, c):
-    # Each pair maps to a two-element tuple. Only the leaves are scalars.
+def value_type(t, c, *, key=False, nested=False):
+    """Validate the full C++ value tree before generating a Python signature."""
     t = t.get_canonical()
-    if t.spelling.removeprefix('const ').startswith('std::pair<') and t.get_num_template_arguments() == 2:
-        first, a = pair_or_scalar(t.get_template_argument_type(0), c)
-        second, b = pair_or_scalar(t.get_template_argument_type(1), c)
-        return f'std::pair<{first}, {second}>', f'tuple[{a}, {b}]'
-    return scalar(t, c)
+    name = t.spelling.removeprefix('const ')
+    if name in SCALARS and (name != 'void' or not nested):
+        return name, SCALARS[name]
+    tag = name.partition('<')[0]
+    if key and tag in ('std::vector', 'std::deque', 'std::list', 'std::map', 'std::unordered_map',
+                       'std::set', 'std::unordered_set'):
+        reject(c, f'{name} would produce an unhashable Python key')
+
+    def part(i, hashable=key):
+        return value_type(t.get_template_argument_type(i), c, key=hashable, nested=True)[1]
+
+    if tag in ('std::vector', 'std::deque', 'std::list'):
+        return name, f'list[{part(0)}]'
+    if tag in ('std::map', 'std::unordered_map'):
+        return name, f'dict[{part(0, True)}, {part(1)}]'
+    if tag in ('std::set', 'std::unordered_set'):
+        return name, f'set[{part(0, True)}]'
+    if tag in ('std::pair', 'std::tuple'):
+        parts = ', '.join(part(i) for i in range(t.get_num_template_arguments()))
+        return name, f'tuple[{parts or "()"}]'
+    if tag == 'std::array':
+        return name, f'tuple[{part(0)}, ...]'
+    if tag == 'std::optional':
+        return name, f'{part(0)} | None'
+    if tag == 'std::complex' and part(0) == 'float':
+        return name, 'complex'
+    reject(c, f'unsupported type {t.spelling!r}')
 
 
-def convert(t, c, *, result=False):
+def convert(t, c):
     if t.kind == TypeKind.LVALUEREFERENCE:
         t = t.get_pointee()
         if not t.is_const_qualified():
             reject(c, 'only const references are supported')
-    name = t.spelling.removeprefix('const ')
-    if name.startswith('std::vector<') and t.get_num_template_arguments() == 1:
-        elem, hint = scalar(t.get_template_argument_type(0), c)
-        return f'std::vector<{elem}>', f'list[{hint}]'
-    if result and t.get_canonical().spelling.removeprefix('const ').startswith('std::map<'):
-        canonical = t.get_canonical()
-        _, key = pair_or_scalar(canonical.get_template_argument_type(0), c)
-        _, value = pair_or_scalar(canonical.get_template_argument_type(1), c)
-        return name, f'dict[{key}, {value}]'
-    return pair_or_scalar(t, c)
+    return value_type(t, c)
+
+
+def output(t, expr):
+    # Copy native references before allocating Python containers: GC callbacks
+    # can mutate a live owner during a recursive conversion.
+    if t.kind == TypeKind.LVALUEREFERENCE and t.get_pointee().get_canonical().kind == TypeKind.RECORD:
+        return f'return detail::snapshot({expr});'
+    return f'return detail::to({expr});'
 
 
 def argument(kind, item):
@@ -88,13 +100,16 @@ def pointer_target(t):
         return decl
 
 
+def is_lookup(m):
+    return any(a.kind == K.ANNOTATE_ATTR and a.spelling == 'pycpp:lookup' for a in m.get_children())
+
+
 def lookup_types(owner, offset):
     lookups = {}
     for m in owner.get_children():
         if m.kind != K.CXX_METHOD or m.access_specifier != Access.PUBLIC:
             continue
-        if not any(a.kind == K.ANNOTATE_ATTR and a.spelling == 'pycpp:lookup'
-                   for a in m.get_children()):
+        if not is_lookup(m):
             continue
         decl = pointer_target(m.result_type)
         if (not decl or m.result_type.get_canonical().get_pointee().is_const_qualified()
@@ -109,7 +124,74 @@ def lookup_types(owner, offset):
     return lookups
 
 
-def result_lookup(m, lookups):
+@dataclass(frozen=True)
+class Member:
+    owner: str
+    child: str
+    fields: tuple[str, ...]
+    slot: int
+    index: int
+
+    @property
+    def alias(self):
+        return f'{self.child} | None'
+
+
+def member_results(declarations, slots):
+    """Only direct, mutable subobjects of another exported type can be views."""
+    classes = {c.get_usr(): c for c in declarations if c.kind in (K.CLASS_DECL, K.STRUCT_DECL)}
+    result, targets = {}, {}
+    for owner_id, owner in classes.items():
+        fields, returns, explicit = {}, set(), set()
+        for m in owner.get_children():
+            if m.kind == K.FIELD_DECL:
+                t = m.type.get_canonical()
+                if t.kind != TypeKind.RECORD or t.is_const_qualified() or t.is_volatile_qualified():
+                    continue
+                target = t.get_declaration().get_usr()
+                if target in classes and m.spelling:
+                    fields.setdefault(target, []).append(m.spelling)
+            elif m.kind == K.CXX_METHOD and m.access_specifier == Access.PUBLIC:
+                child = pointer_target(m.result_type)
+                if child is not None:
+                    returns.add(child.get_usr())
+                    if is_lookup(m):
+                        explicit.add(child.get_usr())
+        for target, names in fields.items():
+            if target not in returns or target in explicit:
+                continue
+            if target not in targets:
+                targets[target] = len(slots)
+                slots.append(classes[target].spelling)
+            result[owner_id, target] = Member(owner.spelling, classes[target].spelling,
+                                              tuple(names), targets[target], len(result))
+    return result
+
+
+def member_code(members):
+    # Explicitly instantiate a typed pointer-to-member for each field. The
+    # compiler checks layout, even for private fields and non-standard-layout types.
+    code = ['namespace pycpp_detail {']
+    registered = set()
+    for view in members.values():
+        if view.slot not in registered:
+            registered.add(view.slot)
+            code.append(f'template<> inline constexpr int member_slot<::{view.child}> = {view.slot};')
+    for view in members.values():
+        tags = []
+        for i, field in enumerate(view.fields):
+            tag = f'Field_{view.index}_{i}'
+            code.append(f'struct {tag} {{ friend constexpr auto field({tag}) noexcept; }};')
+            code.append(f'template struct MemberField<{tag}, &::{view.owner}::{field}>;')
+            tags.append(f'field({tag}{{}})')
+        code.append(f'static PyObject* member_{view.index}(PyObject* self, ::{view.child}* value) {{')
+        code.append(f'    return view_of<::{view.owner}>(self, value, {", ".join(tags)});')
+        code.append('}')
+    code.append('} // namespace pycpp_detail\n')
+    return '\n'.join(code)
+
+
+def result_lookup(m, lookups, members):
     """Only a registered owner can turn a returned child into a reference."""
     if m.kind != K.CXX_METHOD:
         return None
@@ -118,9 +200,14 @@ def result_lookup(m, lookups):
         return None
     ref = lookups.get(child.get_usr())
     if not ref:
+        member = members.get((m.semantic_parent.get_usr(), child.get_usr()))
+        if member:
+            if m.result_type.get_canonical().get_pointee().is_const_qualified():
+                reject(m, 'cannot expose a const pointer as a mutable member')
+            return member
         reject(m, f'unsupported type {m.result_type.spelling!r}. Returning a child requires a stable '
                   f'[[clang::annotate("pycpp:lookup")]] {child.spelling}* lookup(int key) '
-                  'on the owner. Keep internal helpers private')
+                  'or a direct member of an exported class')
     if ref.name == m.spelling:
         return ref
     if m.result_type.get_canonical().get_pointee().is_const_qualified():
@@ -138,7 +225,7 @@ class Method:
     source: object
     name: str
     args: list
-    result: str | Lookup
+    result: str | Lookup | Member
     hint: str
 
     def stub(self, name=None):
@@ -178,8 +265,10 @@ class Method:
             expr = f'B::get(self).{self.source.spelling}({params})'
             if isinstance(self.result, Lookup):
                 body = f'return {self.result.cpp}::from_pointer(self, {expr});'
+            elif isinstance(self.result, Member):
+                body = f'return detail::member_{self.result.index}(self, {expr});'
             else:
-                body = expr + '; Py_RETURN_NONE;' if self.result == 'void' else f'return detail::to({expr});'
+                body = expr + '; Py_RETURN_NONE;' if self.result == 'void' else output(self.source.result_type, expr)
         key = '(n ? args[0] : nullptr)' if count > 1 else ('arg' if count else '')
         fn = f'call_{self.name}'
         code = f"""static PyObject* {fn}(PyObject* self, {sig}) {{
@@ -190,7 +279,7 @@ class Method:
         return code, entry
 
 
-def describe(c, offset):
+def describe(c, offset, members):
     name = identifier(c)
     if not c.is_definition():
         reject(c, 'expected a complete class')
@@ -206,7 +295,7 @@ def describe(c, offset):
             declared_ctor = True
         if m.kind == K.DESTRUCTOR and (m.access_specifier != Access.PUBLIC or m.is_deleted_method()):
             reject(m, 'destructor must be public and usable')
-        if m.kind == K.CXX_ACCESS_SPEC_DECL or m.access_specifier != Access.PUBLIC:
+        if m.kind in (K.CXX_ACCESS_SPEC_DECL, K.TYPE_ALIAS_DECL, K.TYPEDEF_DECL) or m.access_specifier != Access.PUBLIC:
             continue
         if m.kind == K.DESTRUCTOR:
             continue
@@ -251,7 +340,7 @@ def describe(c, offset):
                 args.append((arg, name, 'object' if n == '__eq__' else repr(name)))
             else:
                 args.append((arg, *convert(p.type, p)))
-        ref = result_lookup(m, lookups)
+        ref = result_lookup(m, lookups, members)
         if ref or any(isinstance(t, Lookup) for _, t, _ in args):
             if n.startswith('_') or n in ('set', 'erase', 'size', 'str', 'repr', 'keys', 'values'):
                 reject(m, 'references are only supported on ordinary instance methods')
@@ -266,7 +355,7 @@ def describe(c, offset):
             result, hint = ref, ref.alias
         else:
             result, hint = ((name, repr(name)) if n == '__add__' and m.result_type.spelling == name
-                            else convert(m.result_type, m, result=True))
+                            else convert(m.result_type, m))
         methods[n] = Method(m, n, args, result, hint)
     if declared_ctor and not ctors:
         reject(c, 'no accessible constructor. Put the constructor under public:')
@@ -300,8 +389,8 @@ def constructor_body(name, ctors):
         }}"""
 
 
-def render(c, names, refs):
-    name, ctors, methods, iterators, lookups = describe(c, len(refs))
+def render(c, names, refs, members):
+    name, ctors, methods, iterators, lookups = describe(c, len(refs), members)
     ns = 'pycpp_bind_' + name
     stub, installs = [], []
     for ref in lookups.values():
@@ -430,9 +519,12 @@ static PyObject* create(PyTypeObject* type, PyObject* args, PyObject* kw) {{
     entries.append('{0, nullptr}')
     code.append('static PyType_Slot slots[] = {\n    ' + ',\n    '.join(entries) + '\n};')
     code.append(f'}} // namespace {ns}')
-    publish = 'publish<true>' if lookups else 'publish'
+    attach = lookups or any(isinstance(m.result, Member) for m in methods.values())
+    publish = 'publish<true>' if attach else 'publish'
     installs.append(f'{ns}::B::{publish}(m, "{name}", {ns}::slots)')
-    return '\n'.join(stub)+'\n', '\n'.join(code)+'\n', installs
+    types = [kind for method in (*ctors.values(), *methods.values())
+             for kind in (method.result, *(arg[1] for arg in method.args)) if isinstance(kind, str)]
+    return '\n'.join(stub)+'\n', '\n'.join(code)+'\n', installs, types
 
 
 def literal(p):
@@ -466,8 +558,8 @@ def literal(p):
     reject(p, 'use a simple literal default')
 
 
-def free_type(t, c, *, result=False):
-    kind, hint = convert(t, c, result=result)
+def free_type(t, c):
+    kind, hint = convert(t, c)
     if hint.startswith('list['):
         hint = '_List' + hint[4:]
     return kind, hint
@@ -480,11 +572,13 @@ def function(c):
     count = len(params)
     names, hints, signature, values = [], [], [], []
     required = count
+    types = []
     for i, p in enumerate(params):
         key = p.spelling
         if not key.isascii() or not key.isidentifier() or keyword.iskeyword(key):
             reject(p, 'expected a Python argument name')
         kind, hint = free_type(p.type, p)
+        types.append(kind)
         names.append(key)
         default = literal(p)
         value = argument(kind, f'args[{i}]')
@@ -495,12 +589,12 @@ def function(c):
         hints.append(f'{key}: {hint}' + (f' = {py}' if default else ''))
         signature.append(key + (f'={py}' if default else ''))
         values.append(value)
-    result, hint = free_type(c.result_type, c, result=True)
+    result, hint = free_type(c.result_type, c)
     stub = f"def {name}({', '.join(hints)}) -> {hint}: ..."
     doc = json.dumps(name + '($module, /' + ''.join(', ' + s for s in signature) + ')\n--\n\n')
     fn = 'pycpp_free_' + name
     expr = f"(::{name})({', '.join(values)})"
-    body = expr + '; Py_RETURN_NONE;' if result == 'void' else f'return detail::to({expr});'
+    body = expr + '; Py_RETURN_NONE;' if result == 'void' else output(c.result_type, expr)
     flags = 'METH_NOARGS'
     args = 'PyObject*'
     setup = ''
@@ -527,16 +621,19 @@ def function(c):
 }}
 """
     entry = f'{{"{name}", reinterpret_cast<PyCFunction>({fn}), {flags}, {doc}}}'
-    return stub, code, entry
+    return stub, code, entry, [*types, result]
 
 
-def emit(classes, functions, ref_count):
+def emit(classes, functions, ref_count, members):
     stubs, code, installs, methods = [], [], [], []
-    for hint, wrapper, calls in classes:
+    used = []
+    for hint, wrapper, calls, types in classes:
+        used.extend(types)
         stubs.append(hint)
         code.append(wrapper)
         installs.extend(f'        if ({call} < 0) return -1;' for call in calls)
-    for hint, wrapper, entry in functions:
+    for hint, wrapper, entry, types in functions:
+        used.extend(types)
         stubs.append(hint)
         code.append(wrapper)
         methods.append(entry)
@@ -551,11 +648,15 @@ def emit(classes, functions, ref_count):
         stub = 'from typing import Iterator as _Iterator\n\n' + stub
     methods.append('{nullptr, nullptr, 0, nullptr}')
     support = Path(__file__).with_suffix('.hpp').read_text()
-    if 'dict[' in stub:
-        support += Path(__file__).with_name('maps.hpp').read_text()
+    extra = ('map', 'unordered_map', 'set', 'unordered_set', 'tuple', 'array',
+             'optional', 'complex', 'list', 'deque')
+    if any(f'std::{tag}<' in t for t in used for tag in extra):
+        support += Path(__file__).with_name('containers.hpp').read_text()
     size, hooks = '0', ''
     if ref_count:
         support += Path(__file__).with_name('references.hpp').read_text()
+        if members:
+            support += Path(__file__).with_name('members.hpp').read_text() + member_code(members)
         size = f'{ref_count} * sizeof(PyObject*)'
         hooks = (', pycpp_detail::ReferenceTypes::traverse, pycpp_detail::ReferenceTypes::clear, '
                  'pycpp_detail::ReferenceTypes::free')

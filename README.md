@@ -145,6 +145,13 @@ counter.set_value(191)
 assert counter.value() == 191
 ```
 
+PyCpp 1.4.8 supports [direct member pointers](NATIVE.md#direct-member-pointers)
+without annotations. If an exported class owns a `Counter counter` member,
+an ordinary `Counter* first() { return &counter; }` method returns a live
+Python view that keeps its owner alive. [Nested values](NATIVE.md#nested-values)
+work in both directions. For example, `std::map<std::pair<int, int>, std::vector<int>>`
+corresponds to `dict[tuple[int, int], list[int]]`.
+
 PyCpp 1.4.6 supports [constructor overloads and map results](NATIVE.md#constructor-overloads-and-map-results).
 For example, a class can support both `Samples()` and `Samples([1, 2, 3])`.
 Nested `std::pair` values become nested tuples. Returning a `std::map` creates
@@ -209,12 +216,14 @@ refreshes the compilation database using the previous interpreter. Supply
 
 You can also enter a subdirectory and run init there. The nearest PyCharm project or Git working tree defines the boundary, with pyproject.toml and the current directory as fallbacks. Nested locations are remembered under ~/Library/Application Support/PyCpp/projects on this Mac. The list reads these records and top-level packages without a recursive project scan. After a manual directory rename or a project transfer, run init at the new location to register the development files again. A binary-only checkout needs no init.
 
-## C++ editing in 1.4.3
+## C++ editing
 
 PyCharm's **Reformat Code** action and clangd use four spaces per indent
 level by default. Pressing Enter between paired braces keeps the caret
 on the indented line inside the block, including when clangd adds a space
-before the opening brace. These defaults apply to managed
+before the opening brace. When a signature or call is split after its opening
+parenthesis, Enter after a comma keeps the next argument at the previous
+argument's indentation. These defaults apply to managed
 C++ files. Python formatting, IDE keymaps and other projects are unchanged.
 
 Completion re-ranks clangd's suggestions as you type. Exact names and

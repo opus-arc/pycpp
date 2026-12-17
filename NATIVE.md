@@ -49,14 +49,47 @@ and METH_FASTCALL. Class arguments are positional-only. Public parameters need P
 names. Operator operands use the same class by value or const reference. Equality disables
 identity hashing. A class that defines only ordering keeps Python identity equality.
 
-The generator supports ordinary signed and unsigned integers, bool, float, double,
-std::string, pycpp::Int and one-dimensional std::vector of the supported scalar types.
-Since 1.4.4, a direct `std::pair<A, B>` of two supported scalar types maps
-to `tuple[A, B]` using the corresponding Python types. For example, a
-`std::pair<int, int>` result from `operator[]` supports `x, y = samples[i]`.
-Pass a two-element tuple for a pair argument. Since 1.4.6 pairs may nest on
-either side. For example, `std::pair<std::pair<int, int>, int>` maps to
-`tuple[tuple[int, int], int]`. Each leaf must be a supported scalar.
+### Nested values
+
+In 1.4.8, the following types compose recursively in free functions, methods
+and constructor arguments. Pass values or const references. The generator
+resolves C++ type aliases and emits the complete Python type in the stub.
+
+| C++ type | Python value |
+| --- | --- |
+| Signed and unsigned integers through `long long`, including `char` | `int` within the C++ range |
+| `pycpp::Int` | Exact Python `int` |
+| `bool`, `std::string` | `bool`, UTF-8 `str` |
+| `float`, `double`, `long double` | `float` at Python double precision |
+| `std::complex<T>` with a floating-point component | `complex` |
+| `std::vector<T>`, `std::list<T>`, `std::deque<T>` | `list[T]` |
+| `std::pair<A,B>`, `std::tuple<Ts...>` | A tuple of the declared length |
+| `std::array<T,N>` | A tuple of length N |
+| `std::map<K,V>`, `std::unordered_map<K,V>` | `dict[K,V]` |
+| `std::set<T>`, `std::unordered_set<T>` | `set[T]` |
+| `std::optional<T>` | `T` or `None` |
+
+For example, a pair of integers can identify the positions where that pair occurs.
+
+```cpp
+#include <map>
+#include <utility>
+#include <vector>
+using Positions = std::map<std::pair<int, int>, std::vector<int>>;
+inline Positions echo(const Positions& positions) { return positions; }
+```
+
+```python
+positions = {(1, 2): [0, 2], (2, 1): [1]}
+assert cpp.echo(positions) == positions
+```
+
+Use a Python dict for map arguments and a tuple for pair or tuple arguments.
+Map keys and set elements must be hashable in Python. The chosen C++ container
+must also support the required comparison or hash. Supply a suitable hasher
+for unordered containers when the standard library has none for the key type.
+Nested optionals share the same Python representation for missing values.
+Containers hold supported values. Object pointers are handled separately.
 
 ### Constructor overloads and map results
 
@@ -67,8 +100,8 @@ Constructors with the same argument count still conflict, even when their
 types differ. Class parameters cannot have default arguments.
 
 A method or free function returning a `std::map` by value or const reference
-produces a new Python dictionary in C++ iteration order. Keys and values can
-be supported scalars or nested pairs. Map arguments are unsupported.
+produces a new Python dictionary in C++ iteration order. Mutating the dict
+or its nested lists leaves the original C++ values unchanged.
 
 ```cpp
 #include <map>
@@ -118,6 +151,46 @@ A failed build blocks importing an obsolete binary. Restart persistent consoles 
 
 In a named package use `#include "_pycpp/pycpp.hpp"` for the optional `pycpp::Int`
 type. Custom build options belong in `_pycpp/options.cmake`.
+
+## Direct member pointers
+
+Since 1.4.8 an ordinary instance method can return a mutable pointer to a
+direct member stored by value. Expose both classes through the bridge. No
+annotation, public field, copy constructor or integer key is required.
+
+```cpp
+class Counter {
+    int count = 0;
+public:
+    void increment() { ++count; }
+    int value() const { return count; }
+};
+class Board {
+    Counter left, right;
+public:
+    Counter* first() { return &left; }
+    Counter* second() { return &right; }
+};
+```
+
+```python
+board = cpp.Board()
+counter = board.first()
+assert isinstance(counter, cpp.Counter)
+counter.increment()
+assert board.first().value() == 1 and board.second().value() == 0
+del board
+assert counter.value() == 1
+```
+
+The Python view keeps the parent alive and exposes the member's bound methods.
+Several views can share the same native value. Each call may create a new
+Python wrapper. A null pointer returns `None`. PyCpp compares non-null pointers
+with the declared members of the current owner. An unexpected address raises
+`ReferenceError`. Pointer fields, references, allocations, array elements and
+container elements do not qualify as direct members. Keep the member alive at
+the same address for the owner's lifetime. For removable children use the
+stable lookup below. An explicit lookup takes precedence for its child type.
 
 ## Borrowed objects
 

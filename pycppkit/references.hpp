@@ -1,4 +1,5 @@
-// Embedded only for modules with explicitly declared child lookups.
+// Embedded only for modules using owner-checked references or member views.
+#include <memory>
 namespace pycpp_detail {
 // One private type per lookup per module. Never trust an assignable module
 // attribute to decide whether an object has the required native layout.
@@ -62,7 +63,8 @@ template<class Owner, auto Lookup, size_t Slot> struct KeyRef {
     }
     static PyObject* wrap(PyObject* owner, int key) {
         auto* type = type_of(owner);
-        auto* ref = reinterpret_cast<KeyRef*>(type->tp_alloc(type, 0));
+        // The generated reference is a final, fixed-size, non-GC type.
+        auto* ref = PyObject_New(KeyRef, type);
         if (!ref) return nullptr;
         Py_INCREF(owner);
         ref->owner = owner;
@@ -76,8 +78,13 @@ template<class Owner, auto Lookup, size_t Slot> struct KeyRef {
             throw PythonError{};
         }
         auto* ref = reinterpret_cast<KeyRef*>(arg);
-        if (ref->owner != owner)
-            throw std::invalid_argument("reference belongs to a different owner");
+        if (ref->owner != owner) {
+            // Two live Python views can refer to the same embedded owner.
+            if constexpr (Box<Owner>::shareable) {
+                if (std::addressof(Box<Owner>::get(ref->owner)) != std::addressof(Box<Owner>::get(owner)))
+                    throw std::invalid_argument("reference belongs to a different owner");
+            } else throw std::invalid_argument("reference belongs to a different owner");
+        }
         auto* target = find(owner, ref->key);
         if (!target) {
             PyErr_Format(PyExc_ReferenceError, "%s key %d was removed", type->tp_name, ref->key);

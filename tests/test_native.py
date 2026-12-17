@@ -117,8 +117,164 @@ inline std::map<std::string, int> bad_key() { return {{"\xff", 1}}; }
         stub = self.stub.read_text()
         self.assertIn('def frequencies(self, /) -> dict[tuple[int, int], int]', stub)
         self.assertIn('def pairs() -> dict[tuple[int, int], int]', stub)
-        self.h.write_text('#include <map>\nint count(const std::map<int, int>& values);\n')
-        self.assertIn('unsupported type', self.cmd(CLI, 'sync', fail=True))
+
+    def test_direct_member_pointers(self):
+        (self.pkg / 'part.hpp').write_text('struct Part { int key; };\ninline int tracks = 0;\n')
+        self.h.write_text("""
+#include "part.hpp"
+#include <string>
+inline int live_tracks() { return tracks; }
+class Track {
+    int level = 0;
+    Part stored{7};
+    Track(const Track&) = delete;
+public:
+    Track() { ++tracks; }
+    ~Track() { --tracks; }
+    void set_level(int value) { level = value; }
+    int get_level() { return level; }
+    std::string str() const { return std::to_string(level); }
+    [[clang::annotate("pycpp:lookup")]]
+    Part* part(int key) { return key == 7 ? &stored : nullptr; }
+    int check(Part* p) { return p->key; }
+};
+class Mixer {
+    Track left, right;
+public:
+    Track* first() { return &left; }
+    Track* select(int index) {
+        if (index == 0) return &left;
+        if (index == 1) return &right;
+        if (index == 2) { static Track foreign; return &foreign; }
+        return nullptr;
+    }
+};
+class Studio {
+    Mixer mixer;
+public:
+    Mixer* open() { return &mixer; }
+};
+""")
+        self.check("""
+            import gc, unittest
+            raises = unittest.TestCase().assertRaises
+            studio = cpp.Studio()
+            assert cpp.live_tracks() == 2
+            before = sys.getrefcount(studio)
+            mixer = studio.open()
+            assert type(mixer) is cpp.Mixer and sys.getrefcount(studio) == before + 1
+            t = mixer.first()
+            assert type(t) is cpp.Track
+            t.set_level(10)
+            assert str(mixer.select(0)) == "10" and mixer.select(1).get_level() == 0
+            assert mixer.select(3) is None
+            with raises(ReferenceError): mixer.select(2)
+            assert cpp.live_tracks() == 3  # Includes the static foreign object.
+            ref = t.part(7)
+            assert mixer.select(0).check(ref) == 7
+            with raises(ValueError): mixer.select(1).check(ref)
+            with raises(ValueError): cpp.Track().check(ref)
+            with raises(ValueError): cpp.Mixer().first().check(ref)
+            del mixer, t
+            gc.collect()
+            assert sys.getrefcount(studio) == before + 1
+            del ref
+            gc.collect()
+            assert sys.getrefcount(studio) == before
+            t = studio.open().first()
+            del studio
+            gc.collect()
+            t.set_level(22)
+            assert t.get_level() == 22
+            for _ in range(1000):
+                t = cpp.Studio().open().first()
+                t.set_level(3)
+            assert cpp.live_tracks() == 3
+            del t
+            gc.collect()
+            assert cpp.live_tracks() == 1
+        """)
+        self.assertIn('def first(self, /) -> Track | None', self.stub.read_text())
+        for field in ('Track* ptr;', 'const Track track;', 'Track a[2];'):
+            self.h.write_text('class Track {}; class Studio { ' + field +
+                              ' public: Track* get_track(); };')
+            self.assertIn('direct member', self.cmd(CLI, 'sync', fail=True))
+        self.h.write_text('class Track {}; class Studio { Track t; public: const Track* get_track(); };')
+        self.assertIn('const pointer', self.cmd(CLI, 'sync', fail=True))
+
+    def test_recursive_containers(self):
+        self.h.write_text(r"""
+#include <array>
+#include <complex>
+#include <deque>
+#include <list>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+using Positions = std::map<std::pair<int, int>, std::vector<int>>;
+class Index {
+    Positions entries;
+public:
+    using Table = Positions;
+    explicit Index(const Table& input) : entries(input) {}
+    const Table& data() const { return entries; }
+};
+inline std::vector<std::pair<int, std::vector<bool>>> flags(
+    std::vector<std::pair<int, std::vector<bool>>> x) { return x; }
+inline std::unordered_map<std::string, std::list<std::optional<int>>> by_name(
+    const std::unordered_map<std::string, std::list<std::optional<int>>>& x) { return x; }
+inline std::tuple<std::set<int>, std::array<double, 2>, std::complex<double>, char> sample(
+    std::tuple<std::set<int>, std::array<double, 2>, std::complex<double>, char> input) { return input; }
+inline std::deque<std::unordered_set<std::string>> groups(
+    std::deque<std::unordered_set<std::string>> entries) { return entries; }
+inline std::map<std::tuple<int, bool>, std::vector<std::map<std::string, long double>>> deep(
+    const std::map<std::tuple<int, bool>, std::vector<std::map<std::string, long double>>>& x) { return x; }
+inline std::map<int, std::vector<std::string>> bad() { return {{1, {"a", "\xff"}}}; }
+inline std::tuple<> empty(std::tuple<> x) { return x; }
+""")
+        self.check("""
+            import unittest
+            raises = unittest.TestCase().assertRaises
+            data = {(2, 1): [1], (1, 2): [0, 2], (3, 4): []}
+            index = cpp.Index(data)
+            a = index.data()
+            assert a == data and list(a) == sorted(data)
+            a[(1, 2)].clear()
+            assert index.data() == data and cpp.Index({}).data() == {}
+            assert cpp.flags([(1, [False, True]), (2, [])]) == [(1, [False, True]), (2, [])]
+            names = {'λ': [1, None, 3], '': []}
+            assert cpp.by_name(names) == names
+            sample = ({1, 4}, (1.25, 2.), 1+2j, 48)
+            assert cpp.sample(input=sample) == sample
+            assert cpp.groups([{'x', 'y'}, set()]) == [{'x', 'y'}, set()]
+            deep = {(10, True): [{'x': -1.5}, {}]}
+            assert cpp.deep(deep) == deep and cpp.empty(()) == ()
+            with raises(UnicodeDecodeError): cpp.bad()
+            for bad in (None, [], {1: []}, {(1,2): [None]}, {(1,): []}):
+                with raises(TypeError): cpp.Index(bad)
+            with raises(OverflowError): cpp.Index({(1,2): [2**90]})
+            with raises(TypeError): cpp.sample((set(), (1.,), 1j, 48))
+            with raises(TypeError): cpp.sample(())
+            with raises(TypeError): cpp.flags([(1,[0])])
+            class Mutate:
+                def __index__(self):
+                    changing.clear()
+                    return 7
+            changing = {(1, 2): [Mutate()], (3, 4): [8]}
+            assert cpp.Index(changing).data() == {(1, 2): [7], (3, 4): [8]}
+            assert changing == {}
+        """)
+        stub = self.stub.read_text()
+        self.assertIn('def data(self, /) -> dict[tuple[int, int], list[int]]', stub)
+        self.assertIn('dict[str, list[int | None]]', stub)
+        self.assertIn('tuple[set[int], tuple[float, ...], complex, int]', stub)
+        self.h.write_text('#include <map>\n#include <vector>\nstd::map<std::vector<int>, int> bad();')
+        self.assertIn('unhashable', self.cmd(CLI, 'sync', fail=True))
         self.assertEqual(self.stub.read_text(), stub)
 
     def test_nested_pairs(self):

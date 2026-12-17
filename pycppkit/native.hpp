@@ -101,6 +101,9 @@ template<class T> [[gnu::always_inline]] inline T integer(PyObject* obj) {
 
 template<class T> struct is_pair : std::false_type {};
 template<class A, class B> struct is_pair<std::pair<A, B>> : std::true_type {};
+template<class T> struct is_vector : std::false_type {};
+template<class T, class A> struct is_vector<std::vector<T, A>> : std::true_type {};
+template<class T> struct Container;
 
 template<class T> T from(PyObject* obj) {
     if constexpr (std::is_same_v<T, pycpp::Int>) {
@@ -126,7 +129,7 @@ template<class T> T from(PyObject* obj) {
             type_error("expected a two-element tuple for std::pair");
         return {from<typename T::first_type>(PyTuple_GET_ITEM(obj, 0)),
                 from<typename T::second_type>(PyTuple_GET_ITEM(obj, 1))};
-    } else {
+    } else if constexpr (is_vector<T>::value) {
         // Take a stable snapshot before a conversion can call back into Python.
         PyObject* seq = PySequence_Tuple(obj);
         if (!seq) throw PythonError{};
@@ -139,7 +142,7 @@ template<class T> T from(PyObject* obj) {
         } catch (...) { Py_DECREF(seq); throw; }
         Py_DECREF(seq);
         return result;
-    }
+    } else return Container<T>::read(obj);
 }
 
 template<class I> Py_ssize_t length(I n) {
@@ -162,20 +165,24 @@ PyObject* to(T value) {
     else if constexpr (std::is_signed_v<T>) return PyLong_FromLongLong(value);
     else return PyLong_FromUnsignedLongLong(value);
 }
-template<class A, class B> PyObject* to(std::pair<A, B> value) {
+template<class T> auto to(const T& value) -> decltype(Container<T>::write(value)) {
+    return Container<T>::write(value);
+}
+template<class T, class A> PyObject* to(const std::vector<T, A>& values);
+template<class A, class B> PyObject* to(const std::pair<A, B>& value) {
     PyObject* result = PyTuple_New(2);
     if (!result) return nullptr;
     try {
-        auto* first = to(std::move(value.first));
+        auto* first = to(value.first);
         if (!first) throw PythonError{};
         PyTuple_SET_ITEM(result, 0, first);
-        auto* second = to(std::move(value.second));
+        auto* second = to(value.second);
         if (!second) throw PythonError{};
         PyTuple_SET_ITEM(result, 1, second);
     } catch (...) { Py_DECREF(result); throw; }
     return result;
 }
-template<class T> PyObject* to(std::vector<T> values) {
+template<class T, class A> PyObject* to(const std::vector<T, A>& values) {
     auto n = length(values.size());
     PyObject* list = PyList_New(n);
     if (!list) return nullptr;
@@ -189,6 +196,8 @@ template<class T> PyObject* to(std::vector<T> values) {
     return list;
 }
 
+template<class T> PyObject* snapshot(T value) { return to(value); }
+
 inline PyObject* iterator(PyObject* snapshot) {
     if (!snapshot) return nullptr;
     auto* it = PyObject_GetIter(snapshot);
@@ -197,20 +206,44 @@ inline PyObject* iterator(PyObject* snapshot) {
 }
 
 // Store the native object inside its final Python type. No second allocation.
+template<class T> inline constexpr int member_slot = -1;
 template<class T> struct Box {
     PyObject_HEAD
     static_assert(alignof(T) <= alignof(void*), "over-aligned class: store it behind a pointer");
     static_assert(std::is_nothrow_destructible_v<T>, "a destructor cannot raise");
-    alignas(T) unsigned char data[sizeof(T)];
+    struct Local { alignas(T) unsigned char data[sizeof(T)]; };
+    // The hot path always follows target. A standalone instance points to
+    // its inline value. A view uses that storage to keep its parent alive.
+    struct Shared {
+        union { alignas(T) unsigned char data[sizeof(T)]; PyObject* owner; };
+        T* target;
+    };
+    static constexpr bool shareable = member_slot<T> >= 0;
+    std::conditional_t<shareable, Shared, Local> storage;
+
+    static PyObject* allocate(PyTypeObject* type) {
+        // Generated types are final and fixed-size. Both view and value
+        // constructors initialize their active storage, so a view needn't
+        // zero-fill space for a potentially large C++ object.
+        if constexpr (shareable) {
+            if (!PyType_HasFeature(type, Py_TPFLAGS_HAVE_GC))
+                return reinterpret_cast<PyObject*>(PyObject_New(Box, type));
+        }
+        return type->tp_alloc(type, 0);
+    }
 
     static T& get(PyObject* self) noexcept {
-        return *std::launder(reinterpret_cast<T*>(reinterpret_cast<Box*>(self)->data));
+        auto& s = reinterpret_cast<Box*>(self)->storage;
+        if constexpr (shareable) return *s.target;
+        else return *std::launder(reinterpret_cast<T*>(s.data));
     }
     template<class... Args> static PyObject* make(PyTypeObject* type, Args&&... args) {
-        auto* obj = type->tp_alloc(type, 0);
+        auto* obj = allocate(type);
         if (!obj) return nullptr;
         try {
-            ::new (reinterpret_cast<Box*>(obj)->data) T(std::forward<Args>(args)...);
+            auto& s = reinterpret_cast<Box*>(obj)->storage;
+            auto* value = ::new (s.data) T(std::forward<Args>(args)...);
+            if constexpr (shareable) s.target = value;
         } catch (...) {
             type->tp_free(obj);
             Py_DECREF(type);
@@ -220,7 +253,11 @@ template<class T> struct Box {
     }
     static void drop(PyObject* self) noexcept {
         auto* type = Py_TYPE(self);
-        get(self).~T();
+        if constexpr (shareable) {
+            auto& s = reinterpret_cast<Box*>(self)->storage;
+            if (static_cast<void*>(s.target) == static_cast<void*>(&s)) s.target->~T();
+            else Py_DECREF(s.owner);
+        } else get(self).~T();
         type->tp_free(self);
         Py_DECREF(type);
     }
@@ -237,6 +274,11 @@ template<class T> struct Box {
         auto* cls = AttachModule ? PyType_FromModuleAndSpec(module, &spec, nullptr)
                                  : PyType_FromSpec(&spec);
         if (!cls) return -1;
+        if constexpr (shareable) {
+            auto** types = static_cast<PyObject**>(PyModule_GetState(module));
+            Py_INCREF(cls);
+            Py_XSETREF(types[member_slot<T>], cls);
+        }
         if (PyModule_AddObject(module, name, cls) < 0) { Py_DECREF(cls); return -1; }
         return 0;
     }
