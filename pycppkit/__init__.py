@@ -14,7 +14,7 @@ from .project import ENTRY, PUBLIC_ENTRY, clear, check_paths, install_files, mat
 from .runtime import digest, outputs, prepare, tools_dir
 from .locations import destination, forget, import_hint, initialization, list_packages, locate, move, project_root, remember
 
-VERSION = '1.4.5'
+VERSION = '1.4.6'
 
 
 def output(*cmd):
@@ -54,7 +54,7 @@ def init(root, pkg, opts, bridge=False):
     py = opts.python or shutil.which('python') or shutil.which('python3') or sys.executable
     output(py, '-I', '-c', 'import sys; assert sys.version_info >= (3, 9), "Python 3.9+ required"')
     generator = hashlib.sha256((std + clang + sdk + output(clang, '--version')).encode())
-    for file in ('generate.py', 'native.py', 'native.hpp', 'references.hpp', 'pycpp.hpp'):
+    for file in ('generate.py', 'native.py', 'native.hpp', 'references.hpp', 'maps.hpp', 'pycpp.hpp'):
         generator.update(Path(__file__).with_name(file).read_bytes())
     version = generator.hexdigest()
     prefix = tool_prefix()

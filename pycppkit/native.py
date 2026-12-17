@@ -37,20 +37,31 @@ def scalar(t, c):
     return name, SCALARS[name]
 
 
-def convert(t, c):
+def pair_or_scalar(t, c):
+    # Each pair maps to a two-element tuple. Only the leaves are scalars.
+    t = t.get_canonical()
+    if t.spelling.removeprefix('const ').startswith('std::pair<') and t.get_num_template_arguments() == 2:
+        first, a = pair_or_scalar(t.get_template_argument_type(0), c)
+        second, b = pair_or_scalar(t.get_template_argument_type(1), c)
+        return f'std::pair<{first}, {second}>', f'tuple[{a}, {b}]'
+    return scalar(t, c)
+
+
+def convert(t, c, *, result=False):
     if t.kind == TypeKind.LVALUEREFERENCE:
         t = t.get_pointee()
         if not t.is_const_qualified():
             reject(c, 'only const references are supported')
     name = t.spelling.removeprefix('const ')
-    if name.startswith('std::pair<') and t.get_num_template_arguments() == 2:
-        first, a = scalar(t.get_template_argument_type(0), c)
-        second, b = scalar(t.get_template_argument_type(1), c)
-        return f'std::pair<{first}, {second}>', f'tuple[{a}, {b}]'
     if name.startswith('std::vector<') and t.get_num_template_arguments() == 1:
         elem, hint = scalar(t.get_template_argument_type(0), c)
         return f'std::vector<{elem}>', f'list[{hint}]'
-    return scalar(t, c)
+    if result and t.get_canonical().spelling.removeprefix('const ').startswith('std::map<'):
+        canonical = t.get_canonical()
+        _, key = pair_or_scalar(canonical.get_template_argument_type(0), c)
+        _, value = pair_or_scalar(canonical.get_template_argument_type(1), c)
+        return name, f'dict[{key}, {value}]'
+    return pair_or_scalar(t, c)
 
 
 def argument(kind, item):
@@ -157,6 +168,7 @@ def describe(c, offset):
     if not c.is_definition():
         reject(c, 'expected a complete class')
     methods = {}
+    ctors = {}
     lookups = lookup_types(c, offset)
     iterators = {}
     declared_ctor = False
@@ -216,27 +228,53 @@ def describe(c, offset):
         if ref or any(isinstance(t, Lookup) for _, t, _ in args):
             if n.startswith('_') or n in ('set', 'erase', 'size', 'str', 'repr', 'keys', 'values'):
                 reject(m, 'references are only supported on ordinary instance methods')
+        if n == '__init__':
+            count = len(args)
+            if count in ctors:
+                reject(m, f'constructor overloads must have different argument counts '
+                       f'({count} already declared on line {ctors[count].source.location.line})')
+            ctors[count] = Method(m, n, args, 'void', 'None')
+            continue
         if ref:
             result, hint = ref, ref.alias
         else:
-            result, hint = ('void', 'None') if n == '__init__' else (
-                (name, repr(name)) if n == '__add__' and m.result_type.spelling == name
-                else convert(m.result_type, m))
+            result, hint = ((name, repr(name)) if n == '__add__' and m.result_type.spelling == name
+                            else convert(m.result_type, m, result=True))
         methods[n] = Method(m, n, args, result, hint)
-    if declared_ctor and '__init__' not in methods:
+    if declared_ctor and not ctors:
         reject(c, 'no accessible constructor. Put the constructor under public:')
     if iterators and (len(iterators) != 2 or
                       iterators['begin'].result_type != iterators['end'].result_type):
         reject(c, 'begin and end must return the same iterator type')
-    methods.setdefault('__init__', Method(c, '__init__', [], 'void', 'None'))
-    return name, methods, iterators, lookups
+    if not ctors:
+        ctors[0] = Method(c, '__init__', [], 'void', 'None')
+    return name, ctors, methods, iterators, lookups
+
+
+def constructor_body(name, ctors):
+    def make(count):
+        args = ctors[count].unpack([f'PyTuple_GET_ITEM(args, {i})' for i in range(count)])
+        return f"return B::make(type{', ' if args else ''}{args});"
+
+    if len(ctors) == 1:
+        count = next(iter(ctors))
+        return f"""if (PyTuple_GET_SIZE(args) != {count} || (kw && PyDict_Size(kw)))
+            detail::type_error("{name} expects {count} positional arguments");
+        {make(count)}"""
+    # Choose the signature before conversion. An iterable may be single-use.
+    counts = sorted(ctors)
+    cases = '\n'.join(f'        case {n}: {make(n)}' for n in counts)
+    allowed = ', '.join(map(str, counts[:-1])) + ' or ' + str(counts[-1])
+    return f"""if (kw && PyDict_Size(kw))
+            detail::type_error("{name} accepts positional arguments only");
+        switch (PyTuple_GET_SIZE(args)) {{
+{cases}
+        default: detail::type_error("{name} expects {allowed} positional arguments");
+        }}"""
 
 
 def render(c, names, refs):
-    name, methods, iterators, lookups = describe(c, len(refs))
-    ctor = methods.pop('__init__')
-    count = len(ctor.args)
-    init = ctor.unpack([f'PyTuple_GET_ITEM(args, {i})' for i in range(count)])
+    name, ctors, methods, iterators, lookups = describe(c, len(refs))
     ns = 'pycpp_bind_' + name
     stub, installs = [], []
     for ref in lookups.values():
@@ -246,15 +284,17 @@ def render(c, names, refs):
         refs.append(ref)
         stub.extend([f'class {ref.alias}:', '    @property', '    def key(self) -> int: ...', ''])
         installs.append(f'{ns}::{ref.cpp}::publish(m, "{ref.alias}")')
-    stub.extend([f'class {name}:', ctor.stub()])
+    stub.append(f'class {name}:')
+    for count in sorted(ctors):
+        if len(ctors) > 1:
+            stub.append('    @_overload')
+        stub.append(ctors[count].stub())
     code = [f"""namespace {ns} {{
 namespace detail = ::pycpp_detail;
 using B = detail::Box<::{name}>;
 static PyObject* create(PyTypeObject* type, PyObject* args, PyObject* kw) {{
     try {{
-        if (PyTuple_GET_SIZE(args) != {count} || (kw && PyDict_Size(kw)))
-            detail::type_error("{name} expects {count} positional arguments");
-        return B::make(type{', ' if init else ''}{init});
+        {constructor_body(name, ctors)}
     }} catch (...) {{ return detail::translate(); }}
 }}"""]
     table = []
@@ -399,8 +439,8 @@ def literal(p):
     reject(p, 'use a simple literal default')
 
 
-def free_type(t, c):
-    kind, hint = convert(t, c)
+def free_type(t, c, *, result=False):
+    kind, hint = convert(t, c, result=result)
     if hint.startswith('list['):
         hint = '_List' + hint[4:]
     return kind, hint
@@ -428,7 +468,7 @@ def function(c):
         hints.append(f'{key}: {hint}' + (f' = {py}' if default else ''))
         signature.append(key + (f'={py}' if default else ''))
         values.append(value)
-    result, hint = free_type(c.result_type, c)
+    result, hint = free_type(c.result_type, c, result=True)
     stub = f"def {name}({', '.join(hints)}) -> {hint}: ..."
     doc = json.dumps(name + '($module, /' + ''.join(', ' + s for s in signature) + ')\n--\n\n')
     fn = 'pycpp_free_' + name
@@ -474,6 +514,8 @@ def emit(classes, functions, ref_count):
         code.append(wrapper)
         methods.append(entry)
     stub = '\n'.join(stubs)
+    if '@_overload' in stub:
+        stub = 'from typing import overload as _overload\n' + stub
     if '_List[' in stub:
         stub = 'from typing import List as _List\n' + stub
     if '_Any]' in stub:
@@ -482,6 +524,8 @@ def emit(classes, functions, ref_count):
         stub = 'from typing import Iterator as _Iterator\n\n' + stub
     methods.append('{nullptr, nullptr, 0, nullptr}')
     support = Path(__file__).with_suffix('.hpp').read_text()
+    if 'dict[' in stub:
+        support += Path(__file__).with_name('maps.hpp').read_text()
     size, hooks = '0', ''
     if ref_count:
         support += Path(__file__).with_name('references.hpp').read_text()

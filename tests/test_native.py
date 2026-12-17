@@ -33,6 +33,128 @@ class Native(unittest.TestCase):
         self.cmd(sys.executable, '-X', 'dev', '-c', 'import cpp, sys\n' + textwrap.dedent(code))
         ast.parse(self.stub.read_text())
 
+    def test_overloaded_constructors(self):
+        self.h.write_text("""
+#include <vector>
+#include <stdexcept>
+class Buffer {
+    int length = 0;
+    Buffer(const Buffer&) = delete;
+public:
+    Buffer(int width, int height) : length(width * height) {
+        if (length < 0) throw std::invalid_argument("negative size");
+    }
+    Buffer() = default;
+    explicit Buffer(const std::vector<int>& items) : length(items.size()) {}
+    int size() const { return length; }
+};
+struct Plain {};
+""")
+        self.check("""
+            import unittest
+            raises = unittest.TestCase().assertRaises
+            assert len(cpp.Buffer()) == 0
+            assert len(cpp.Buffer([4, 8, 9])) == 3
+            assert len(cpp.Buffer(iter([4, 8]))) == 2
+            assert len(cpp.Buffer(2, 3)) == 6
+            with raises(TypeError): cpp.Buffer(1, 2, 3)
+            with raises(TypeError): cpp.Buffer(items=[1])
+            with raises(TypeError): cpp.Buffer(None)
+            with raises(TypeError): cpp.Buffer([None])
+            with raises(OverflowError): cpp.Buffer([2**90])
+            with raises(ValueError): cpp.Buffer(-1, 2)
+            assert type(cpp.Plain()) is cpp.Plain
+            with raises(TypeError): cpp.Plain(0)
+        """)
+        stub = self.stub.read_text()
+        self.assertEqual(stub.count('from typing import overload as _overload'), 1)
+        self.assertEqual(stub.count('@_overload'), 3)
+        self.assertIn('def __init__(self, /) -> None', stub)
+        self.assertIn('def __init__(self, items: list[int], /) -> None', stub)
+        self.assertIn('def __init__(self, width: int, height: int, /) -> None', stub)
+        self.h.write_text('struct Bad { Bad(int i); Bad(double d); };')
+        self.assertIn('different argument counts', self.cmd(CLI, 'sync', fail=True))
+        self.assertEqual(self.stub.read_text(), stub)
+        self.h.write_text('struct Single { Single() = default; };')
+        self.check('assert type(cpp.Single()) is cpp.Single')
+        self.assertNotIn('_overload', self.stub.read_text())
+
+    def test_map_results(self):
+        self.h.write_text(r"""
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+class Frequencies {
+    std::map<std::pair<int, int>, int> counts;
+public:
+    Frequencies() = default;
+    explicit Frequencies(const std::vector<int>& values) {
+        for (size_t i = 1; i < values.size(); ++i) ++counts[{values[i-1], values[i]}];
+    }
+    const std::map<std::pair<int, int>, int>& frequencies() const { return counts; }
+};
+inline std::map<std::pair<int, int>, int> pairs() { return {{{2, 1}, 1}, {{1, 2}, 2}}; }
+inline std::map<int, std::string> bad_value() { return {{1, "ok"}, {2, "\xff"}}; }
+inline std::map<std::string, int> bad_key() { return {{"\xff", 1}}; }
+""")
+        self.check("""
+            import unittest
+            raises = unittest.TestCase().assertRaises
+            assert cpp.Frequencies().frequencies() == {}
+            assert cpp.Frequencies([9]).frequencies() == {}
+            f = cpp.Frequencies([1, 2, 1, 2])
+            counts = f.frequencies()
+            assert type(counts) is dict
+            assert counts == cpp.pairs() == {(1, 2): 2, (2, 1): 1}
+            assert list(counts) == [(1, 2), (2, 1)]
+            counts.clear()
+            assert f.frequencies() == cpp.pairs()
+            assert cpp.Frequencies([-1, -1, -1]).frequencies() == {(-1, -1): 2}
+            with raises(UnicodeDecodeError): cpp.bad_value()
+            with raises(UnicodeDecodeError): cpp.bad_key()
+        """)
+        stub = self.stub.read_text()
+        self.assertIn('def frequencies(self, /) -> dict[tuple[int, int], int]', stub)
+        self.assertIn('def pairs() -> dict[tuple[int, int], int]', stub)
+        self.h.write_text('#include <map>\nint count(const std::map<int, int>& values);\n')
+        self.assertIn('unsupported type', self.cmd(CLI, 'sync', fail=True))
+        self.assertEqual(self.stub.read_text(), stub)
+
+    def test_nested_pairs(self):
+        self.h.write_text(r"""
+#include <string>
+#include <utility>
+class Stats {
+public:
+    std::pair<std::pair<int, int>, int> pair_frequency() const { return {{1, -2}, 7}; }
+    int count(const std::pair<std::pair<int, int>, int>& item) const { return item.second; }
+};
+inline std::pair<int, std::pair<double, std::pair<std::string, bool>>> echo(
+    std::pair<int, std::pair<double, std::pair<std::string, bool>>> x) { return x; }
+inline std::pair<int, std::pair<int, std::string>> bad() { return {0, {1, "\xff"}}; }
+""")
+        self.check("""
+            import unittest
+            raises = unittest.TestCase().assertRaises
+            s = cpp.Stats()
+            pair, count = s.pair_frequency()
+            assert pair == (1, -2) and count == 7
+            assert s.count((pair, count)) == count
+            item = (9, (0.125, ('é', True)))
+            assert cpp.echo(item) == item
+            for wrong in (([], 3), ((1,), 3), ((1, 2, 3), 3), ((1, None), 3)):
+                with raises(TypeError): s.count(wrong)
+            with raises(OverflowError): s.count(((1, 2**80), 3))
+            with raises(UnicodeDecodeError): cpp.bad()
+        """)
+        stub = self.stub.read_text()
+        self.assertIn('pair_frequency(self, /) -> tuple[tuple[int, int], int]', stub)
+        self.assertIn('tuple[int, tuple[float, tuple[str, bool]]]', stub)
+        self.h.write_text('#include <utility>\nstd::pair<int, std::pair<int*, int>> bad();\n')
+        self.assertIn('unsupported type', self.cmd(CLI, 'sync', fail=True))
+        self.assertEqual(self.stub.read_text(), stub)
+
     def test_borrowed_references(self):
         (self.pkg/'objects.hpp').write_text("""
 #pragma once

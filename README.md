@@ -145,6 +145,11 @@ counter.set_value(191)
 assert counter.value() == 191
 ```
 
+PyCpp 1.4.6 supports [constructor overloads and map results](NATIVE.md#constructor-overloads-and-map-results).
+For example, a class can support both `Samples()` and `Samples([1, 2, 3])`.
+Nested `std::pair` values become nested tuples. Returning a `std::map` creates
+a Python dictionary.
+
 Since 1.4.5, a class can expose [borrowed objects](NATIVE.md#borrowed-objects)
 through a stable integer key. For example, `mixer.set_gain(track, 0.5)` accepts a
 track reference returned by that mixer. PyCpp checks the type, the owner and

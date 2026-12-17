@@ -33,7 +33,7 @@ The type owns its C++ value in place. There is no Python method forwarding layer
 
 | C++ declaration | Python protocol |
 | --- | --- |
-| Implicit constructor or one public constructor | `C(...)` |
+| Implicit constructor or public constructors with distinct argument counts | `C(...)` |
 | `size()` returning an integral count | `len(c)` |
 | `operator[](key)`, otherwise a non-void `get(key)` | `c[key]` |
 | `void set(key, value)` with a getter | `c[key] = value` |
@@ -54,8 +54,48 @@ std::string, pycpp::Int and one-dimensional std::vector of the supported scalar 
 Since 1.4.4, a direct `std::pair<A, B>` of two supported scalar types maps
 to `tuple[A, B]` using the corresponding Python types. For example, a
 `std::pair<int, int>` result from `operator[]` supports `x, y = samples[i]`.
-Pass a two-element tuple for a pair argument. Nested pairs, containers and
-pointers as pair elements are unsupported.
+Pass a two-element tuple for a pair argument. Since 1.4.6 pairs may nest on
+either side. For example, `std::pair<std::pair<int, int>, int>` maps to
+`tuple[tuple[int, int], int]`. Each leaf must be a supported scalar.
+
+### Constructor overloads and map results
+
+In 1.4.6 each public constructor can take a different number of positional
+arguments. PyCpp selects the constructor by count before converting the
+arguments and emits one `@overload` signature per constructor in the stub.
+Constructors with the same argument count still conflict, even when their
+types differ. Class parameters cannot have default arguments.
+
+A method or free function returning a `std::map` by value or const reference
+produces a new Python dictionary in C++ iteration order. Keys and values can
+be supported scalars or nested pairs. Map arguments are unsupported.
+
+```cpp
+#include <map>
+#include <utility>
+#include <vector>
+
+class Samples {
+    std::map<std::pair<int, int>, int> counts;
+public:
+    Samples() = default;
+    explicit Samples(const std::vector<int>& data) {
+        for (std::size_t i = 1; i < data.size(); ++i)
+            ++counts[{data[i - 1], data[i]}];
+    }
+    const std::map<std::pair<int, int>, int>& frequencies() const {
+        return counts;
+    }
+};
+```
+
+```python
+assert cpp.Samples().frequencies() == {}
+s = cpp.Samples([1, 2, 1, 2])
+assert s.frequencies() == {(1, 2): 2, (2, 1): 1}
+```
+
+### Conversion and lifetime
 
 Use values or const references. Input temporaries live for the call. Do not retain
 references to those temporaries. Strings use UTF-8. Vector conversions copy, as does
