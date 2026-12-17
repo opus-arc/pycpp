@@ -33,6 +33,94 @@ class Native(unittest.TestCase):
         self.cmd(sys.executable, '-X', 'dev', '-c', 'import cpp, sys\n' + textwrap.dedent(code))
         ast.parse(self.stub.read_text())
 
+    def test_borrowed_references(self):
+        (self.pkg/'objects.hpp').write_text("""
+#pragma once
+struct Item { int amount; };
+struct Channel { double level; };
+""")
+        self.h.write_text("""
+#include "objects.hpp"
+#include <unordered_map>
+class Rack {
+    std::unordered_map<int, Item> items{{4, {20}}};
+    Channel master{0.5};
+public:
+    int amount(const Item* entry) const { return entry->amount; }
+    void change(Item* entry, int value) { entry->amount = value; }
+    void drop(int key) { items.erase(key); }
+    [[clang::annotate("pycpp:lookup")]]
+    Item* item(int key) {
+        auto it = items.find(key);
+        return it == items.end() ? nullptr : &it->second;
+    }
+    [[clang::annotate("pycpp:lookup")]]
+    Channel* channel(int key) { return key == 0 ? &master : nullptr; }
+    double mix(const Item* entry, Channel* output) { return entry->amount * output->level; }
+};
+class Other {
+    Item first{12};
+public:
+    [[clang::annotate("pycpp:lookup")]]
+    Item* item(int key) { return key == 4 ? &first : nullptr; }
+    int read(const Item* entry) const { return entry->amount; }
+};
+""")
+        self.check("""
+            import gc, unittest
+            raises = unittest.TestCase().assertRaises
+            r = cpp.Rack()
+            before = sys.getrefcount(r)
+            i, c = r.item(4), r.channel(0)
+            assert type(i) is cpp.RackItemRef and i.key == 4
+            assert type(c) is cpp.RackChannelRef and 'key=0' in repr(c)
+            assert sys.getrefcount(r) == before + 2
+            with raises(AttributeError): i.key = 0
+            with raises(TypeError): cpp.RackItemRef()
+            with raises(TypeError): object.__new__(cpp.RackItemRef)
+            with raises(KeyError): r.item(999)
+            with raises(OverflowError): r.item(2**80)
+            with raises(ValueError): cpp.Rack().change(i, 9)
+            other = cpp.Other()
+            assert other.read(other.item(4)) == 12
+            for obj in (other.item(4), c, None, 4, 0, r):
+                with raises(TypeError): r.change(obj, 9)
+            del obj  # The last loop variable also owns a reference to r.
+            assert r.amount(i) == 20 and r.mix(i, c) == 10.
+            r.change(i, 18)
+            assert r.mix(r.item(4), c) == 9.
+            class Mutate:
+                def __index__(self):
+                    r.drop(4)
+                    return 7
+            with raises(ReferenceError): r.change(i, Mutate())
+            with raises(ReferenceError): r.amount(i)
+            with raises(ReferenceError): r.mix(i, c)
+            del i, c
+            gc.collect()
+            assert sys.getrefcount(r) == before
+        """)
+        stub = self.stub.read_text()
+        self.assertIn('def item(self, key: int, /) -> RackItemRef', stub)
+        self.assertIn('def mix(self, entry: RackItemRef, output: RackChannelRef, /) -> float', stub)
+
+    def test_invalid_references(self):
+        (self.pkg/'objects.hpp').write_text('struct Item {};\n')
+        marker = '[[clang::annotate("pycpp:lookup")]] '
+        before = self.stub.read_text()
+        for decl, error in [
+            ('void use(Item* item);', 'pycpp:lookup'),
+            ('Item* raw();', 'unsupported type'),
+            (marker + 'Item* by_name(double key);', 'pycpp:lookup requires'),
+            (marker + 'const Item* by_id(int key);', 'pycpp:lookup requires'),
+            (marker + 'int* by_id(int key);', 'pycpp:lookup requires'),
+            (marker + 'Item* a(int k);' + marker + 'Item* b(int k);', 'duplicate reference'),
+            (marker + 'Item* a(int k); Rack(Item* item);', 'ordinary instance methods'),
+        ]:
+            self.h.write_text('#include "objects.hpp"\nstruct Rack { ' + decl + ' };\n')
+            self.assertIn(error, self.cmd(CLI, 'sync', fail=True))
+            self.assertEqual(self.stub.read_text(), before)
+
     def test_pair_tuple_conversion(self):
         self.h.write_text(r"""
 #include <string>

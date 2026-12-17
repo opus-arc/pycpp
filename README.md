@@ -145,6 +145,11 @@ counter.set_value(191)
 assert counter.value() == 191
 ```
 
+Since 1.4.5, a class can expose [borrowed objects](NATIVE.md#borrowed-objects)
+through a stable integer key. For example, `mixer.set_gain(track, 0.5)` accepts a
+track reference returned by that mixer. PyCpp checks the type, the owner and
+whether the track still exists before passing a C++ pointer.
+
 See [class mappings and constraints](NATIVE.md), the [stable-ID chain](examples/chain/cpp/api.hpp)
 and [two integer containers](examples/containers/cpp/api.hpp). To build disposable copies and run
 the correctness checks and per-operation latency target, use the project Python from this checkout.
@@ -226,7 +231,7 @@ Restart PyCharm once if the plugin was updated while the IDE was open.
 - Edit `pycpp-bridge.hpp` and the headers it includes. Classic packages use `api.hpp` and top-level `api_*.hpp`. Put implementation code in any .cpp, .cc or .cxx under the package. CMake picks up new sources on the next build. The generated directory, dot paths and Python bytecode directories are reserved.
 - In a trusted PyCharm project, editing a public header or a tracked local include triggers an 800 ms debounce. The plugin saves just that document, refreshes the stub and generates bindings without compiling. It leaves global save settings and keymaps alone. On a header error it keeps the last usable stub. Look in the IDE status bar and `example/_pycpp/cache/error.txt` (classic `cpp/tools/cache/error.txt`).
 - Run, Debug and test as usual. The first import in each Python process checks for changes and builds if needed. An invalid interface or failed build stops the import. Restart long-lived Python consoles or kernels after edits. Debugging covers Python.
-- In classic mode, keep `api.hpp` even when it contains zero declarations. Global, non-overloaded functions with named arguments are supported. Use scalar types, std::string and common std::vector types with simple literal defaults. For classes see [native bindings](NATIVE.md). Keep implementation templates, namespaces, pointers and conditional APIs private. The header validator uses the package directory, selected C++ standard and Apple SDK. Extra CMake options for the implementation can go in `example/_pycpp/options.cmake` (classic `cpp/tools/options.cmake`) on target `_native`.
+- In classic mode, keep `api.hpp` even when it contains zero declarations. Global, non-overloaded functions with named arguments are supported. Use scalar types, std::string and common std::vector types with simple literal defaults. For classes see [native bindings](NATIVE.md). Keep implementation templates, namespaces, unregistered pointers and conditional APIs private. The header validator uses the package directory, selected C++ standard and Apple SDK. Extra CMake options for the implementation can go in `example/_pycpp/options.cmake` (classic `cpp/tools/options.cmake`) on target `_native`.
 - Use `pycpp init --package native_cpp` for a name collision. Select that package later by its full path or the same `--package` option. Use `--std 17` to select C++17 instead of C++20, or `--python /path/to/python` to set the initial compilation database. Runtime builds use the importing interpreter.
 
 ## Share with Python-only collaborators

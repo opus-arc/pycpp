@@ -2,7 +2,7 @@
   <id>dev.opusarc.pycpp</id>
   <name>PyCpp for PyCharm</name>
   <vendor>Opus Arc</vendor>
-  <version>1.4.4</version>
+  <version>1.4.5</version>
   <idea-version since-build="BUILD_BRANCH" until-build="BUILD_BRANCH.*"/>
   <depends>com.intellij.modules.platform</depends>
   <depends>com.redhat.devtools.lsp4ij</depends>

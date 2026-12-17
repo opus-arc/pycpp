@@ -224,6 +224,7 @@ template<class T> struct Box {
         type->tp_free(self);
         Py_DECREF(type);
     }
+    template<bool AttachModule = false>
     static int publish(PyObject* module, const char* name, PyType_Slot* slots) {
         const char* base = PyModule_GetName(module);
         if (!base) return -1;
@@ -233,7 +234,8 @@ template<class T> struct Box {
         flags |= Py_TPFLAGS_IMMUTABLETYPE;
 #endif
         PyType_Spec spec{path.c_str(), sizeof(Box), 0, flags, slots};
-        auto* cls = PyType_FromSpec(&spec);
+        auto* cls = AttachModule ? PyType_FromModuleAndSpec(module, &spec, nullptr)
+                                 : PyType_FromSpec(&spec);
         if (!cls) return -1;
         if (PyModule_AddObject(module, name, cls) < 0) { Py_DECREF(cls); return -1; }
         return 0;

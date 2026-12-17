@@ -79,6 +79,75 @@ A failed build blocks importing an obsolete binary. Restart persistent consoles 
 In a named package use `#include "_pycpp/pycpp.hpp"` for the optional `pycpp::Int`
 type. Custom build options belong in `_pycpp/options.cmake`.
 
+## Borrowed objects
+
+Since 1.4.5, an instance can lend Python a typed reference to a child.
+The owner supplies one public lookup per child type. Use a stable C++ `int`
+key that stays unique for the entire lifetime of the owner, including after
+removal. A moving vector index or a reusable slot number does not qualify.
+
+For example, place the child definition in a helper header and expose only
+the owner header through the bridge.
+
+```cpp
+// track.hpp
+#pragma once
+struct Track { double gain; };
+```
+
+```cpp
+// mixer.hpp
+#pragma once
+#include "track.hpp"
+#include <unordered_map>
+
+class Mixer {
+    std::unordered_map<int, Track> tracks{{3, {0.5}}};
+public:
+    [[clang::annotate("pycpp:lookup")]]
+    Track* track(int key) {
+        auto it = tracks.find(key);
+        return it == tracks.end() ? nullptr : &it->second;
+    }
+    double gain(const Track* t) const { return t->gain; }
+    void set_gain(Track* t, double level) { t->gain = level; }
+    void remove(int key) { tracks.erase(key); }
+};
+```
+
+```python
+import cpp
+mixer = cpp.Mixer()
+track = mixer.track(3)
+assert isinstance(track, cpp.MixerTrackRef) and track.key == 3
+mixer.set_gain(track, 0.75)
+assert mixer.gain(track) == 0.75
+mixer.remove(3)
+# mixer.gain(track) now raises ReferenceError.
+```
+
+The generated reference keeps the owner alive and exposes a read-only
+`key`. It holds no child address. Calling the lookup with a missing key raises
+`KeyError`. Passing an integer, `None` or the wrong reference type raises
+`TypeError`. A reference from another instance of the same owner class raises
+`ValueError`. A key that has disappeared raises `ReferenceError` when used.
+
+The annotated method must return a mutable class or struct pointer for a
+live key and `nullptr` for a missing one. Keep the lookup side-effect free.
+PyCpp runs it again for each pointer argument after converting all ordinary
+arguments. The owner must keep the resolved objects valid throughout the
+native call. Avoid re-entering Python or mutating the storage in ways that
+invalidate pointers during that call. Never delete a borrowed object through
+a reference or retain its address beyond the call. Reusing a key would let
+an old reference select a different object. PyCpp cannot detect such reuse.
+
+Use `T*` or `const T*` on ordinary instance methods of that same owner.
+Constructors, free functions, arbitrary pointer return values and ownership
+transfer are outside this interface. Child fields remain private to C++.
+Reuse the reference in a loop to avoid a second lookup and a Python allocation
+per call. A method that takes a key directly remains useful when you already
+have that key.
+
 ## Choose storage for the workload
 
 - [Chain](examples/chain/cpp/api.hpp) uses ordinary uint32_t values. Stable IDs survive deletion.

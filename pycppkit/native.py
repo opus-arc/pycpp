@@ -58,12 +58,52 @@ def argument(kind, item):
     return f'detail::{convert}<{kind}>({item})'
 
 
+@dataclass(frozen=True)
+class Lookup:
+    name: str
+    alias: str
+    cpp: str
+
+
+def pointer_target(t):
+    t = t.get_canonical()
+    if t.kind != TypeKind.POINTER:
+        return None
+    record = t.get_pointee()
+    if record.kind != TypeKind.RECORD or record.is_volatile_qualified():
+        return None
+    decl = record.get_declaration()
+    if decl.kind in (K.STRUCT_DECL, K.CLASS_DECL) and decl.spelling and decl.get_usr():
+        return decl
+
+
+def lookup_types(owner, offset):
+    lookups = {}
+    for m in owner.get_children():
+        if m.kind != K.CXX_METHOD or m.access_specifier != Access.PUBLIC:
+            continue
+        if not any(a.kind == K.ANNOTATE_ATTR and a.spelling == 'pycpp:lookup'
+                   for a in m.get_children()):
+            continue
+        decl = pointer_target(m.result_type)
+        if (not decl or m.result_type.get_canonical().get_pointee().is_const_qualified()
+                or [p.type.spelling for p in m.get_arguments()] != ['int']):
+            reject(m, 'pycpp:lookup requires T* method(int key) with a non-const class T')
+        name = identifier(m)
+        alias = owner.spelling + identifier(decl) + 'Ref'
+        if decl.get_usr() in lookups or any(r.alias == alias for r in lookups.values()):
+            reject(m, 'duplicate reference type or lookup')
+        cpp = f'detail::KeyRef<::{owner.spelling}, &::{owner.spelling}::{name}, {offset + len(lookups)}>'
+        lookups[decl.get_usr()] = Lookup(name, alias, cpp)
+    return lookups
+
+
 @dataclass
 class Method:
     source: object
     name: str
     args: list
-    result: str
+    result: str | Lookup
     hint: str
 
     def stub(self, name=None):
@@ -84,8 +124,24 @@ class Method:
             sig = 'PyObject* const* args, Py_ssize_t n'
             check = f'if (n != {count}) detail::type_error("{self.name} expects {count} arguments");'
             items = [f'args[{i}]' for i in range(count)]
-        expr = f'B::get(self).{self.source.spelling}({self.unpack(items)})'
-        body = expr + '; Py_RETURN_NONE;' if self.result == 'void' else f'return detail::to({expr});'
+        if isinstance(self.result, Lookup):
+            body = f'return {self.result.cpp}::make(self, arg);'
+        else:
+            if any(isinstance(kind, Lookup) for _, kind, _ in self.args):
+                # Finish every potentially re-entrant Python conversion before
+                # looking up a pointer. __index__ could remove the target.
+                args = []
+                for i, ((_, kind, _), item) in enumerate(zip(self.args, items)):
+                    if isinstance(kind, Lookup):
+                        args.append(f'{kind.cpp}::resolve(self, {item})')
+                    else:
+                        check += f' auto v{i} = {argument(kind, item)};'
+                        args.append(f'std::move(v{i})')
+                params = ', '.join(args)
+            else:
+                params = self.unpack(items)
+            expr = f'B::get(self).{self.source.spelling}({params})'
+            body = expr + '; Py_RETURN_NONE;' if self.result == 'void' else f'return detail::to({expr});'
         key = '(n ? args[0] : nullptr)' if count > 1 else ('arg' if count else '')
         fn = f'call_{self.name}'
         code = f"""static PyObject* {fn}(PyObject* self, {sig}) {{
@@ -96,11 +152,12 @@ class Method:
         return code, entry
 
 
-def describe(c):
+def describe(c, offset):
     name = identifier(c)
     if not c.is_definition():
         reject(c, 'expected a complete class')
     methods = {}
+    lookups = lookup_types(c, offset)
     iterators = {}
     declared_ctor = False
     for m in c.get_children():
@@ -143,13 +200,28 @@ def describe(c):
             arg = identifier(p)
             if arg == 'self':
                 reject(p, 'self is reserved')
-            if n in ('__eq__', '__lt__', '__add__') and p.type.spelling in (name, 'const '+name+' &'):
+            decl = pointer_target(p.type)
+            if decl:
+                if decl.get_usr() not in lookups:
+                    reject(p, f'unsupported type {p.type.spelling!r}. Keep this method private or '
+                           f'declare a stable [[clang::annotate("pycpp:lookup")]] '
+                           f'{decl.spelling}* lookup(int key) on {name}')
+                ref = lookups[decl.get_usr()]
+                args.append((arg, ref, ref.alias))
+            elif n in ('__eq__', '__lt__', '__add__') and p.type.spelling in (name, 'const '+name+' &'):
                 args.append((arg, name, 'object' if n == '__eq__' else repr(name)))
             else:
                 args.append((arg, *convert(p.type, p)))
-        result, hint = ('void', 'None') if n == '__init__' else (
-            (name, repr(name)) if n == '__add__' and m.result_type.spelling == name
-            else convert(m.result_type, m))
+        ref = next((r for r in lookups.values() if r.name == n), None)
+        if ref or any(isinstance(t, Lookup) for _, t, _ in args):
+            if n.startswith('_') or n in ('set', 'erase', 'size', 'str', 'repr', 'keys', 'values'):
+                reject(m, 'references are only supported on ordinary instance methods')
+        if ref:
+            result, hint = ref, ref.alias
+        else:
+            result, hint = ('void', 'None') if n == '__init__' else (
+                (name, repr(name)) if n == '__add__' and m.result_type.spelling == name
+                else convert(m.result_type, m))
         methods[n] = Method(m, n, args, result, hint)
     if declared_ctor and '__init__' not in methods:
         reject(c, 'no accessible constructor. Put the constructor under public:')
@@ -157,16 +229,24 @@ def describe(c):
                       iterators['begin'].result_type != iterators['end'].result_type):
         reject(c, 'begin and end must return the same iterator type')
     methods.setdefault('__init__', Method(c, '__init__', [], 'void', 'None'))
-    return name, methods, iterators
+    return name, methods, iterators, lookups
 
 
-def render(c):
-    name, methods, iterators = describe(c)
+def render(c, names, refs):
+    name, methods, iterators, lookups = describe(c, len(refs))
     ctor = methods.pop('__init__')
     count = len(ctor.args)
     init = ctor.unpack([f'PyTuple_GET_ITEM(args, {i})' for i in range(count)])
-    stub = [f'class {name}:', ctor.stub()]
     ns = 'pycpp_bind_' + name
+    stub, installs = [], []
+    for ref in lookups.values():
+        if ref.alias in names:
+            reject(c, f'reference name collision: {ref.alias}')
+        names.add(ref.alias)
+        refs.append(ref)
+        stub.extend([f'class {ref.alias}:', '    @property', '    def key(self) -> int: ...', ''])
+        installs.append(f'{ns}::{ref.cpp}::publish(m, "{ref.alias}")')
+    stub.extend([f'class {name}:', ctor.stub()])
     code = [f"""namespace {ns} {{
 namespace detail = ::pycpp_detail;
 using B = detail::Box<::{name}>;
@@ -283,8 +363,9 @@ static PyObject* create(PyTypeObject* type, PyObject* args, PyObject* kw) {{
     entries.append('{0, nullptr}')
     code.append('static PyType_Slot slots[] = {\n    ' + ',\n    '.join(entries) + '\n};')
     code.append(f'}} // namespace {ns}')
-    install = f'{ns}::B::publish(m, "{name}", {ns}::slots)'
-    return '\n'.join(stub)+'\n', '\n'.join(code)+'\n', install
+    publish = 'publish<true>' if lookups else 'publish'
+    installs.append(f'{ns}::B::{publish}(m, "{name}", {ns}::slots)')
+    return '\n'.join(stub)+'\n', '\n'.join(code)+'\n', installs
 
 
 def literal(p):
@@ -382,12 +463,12 @@ def function(c):
     return stub, code, entry
 
 
-def emit(classes, functions):
+def emit(classes, functions, ref_count):
     stubs, code, installs, methods = [], [], [], []
-    for hint, wrapper, call in classes:
+    for hint, wrapper, calls in classes:
         stubs.append(hint)
         code.append(wrapper)
-        installs.append(f'        if ({call} < 0) return -1;')
+        installs.extend(f'        if ({call} < 0) return -1;' for call in calls)
     for hint, wrapper, entry in functions:
         stubs.append(hint)
         code.append(wrapper)
@@ -401,6 +482,12 @@ def emit(classes, functions):
         stub = 'from typing import Iterator as _Iterator\n\n' + stub
     methods.append('{nullptr, nullptr, 0, nullptr}')
     support = Path(__file__).with_suffix('.hpp').read_text()
+    size, hooks = '0', ''
+    if ref_count:
+        support += Path(__file__).with_name('references.hpp').read_text()
+        size = f'{ref_count} * sizeof(PyObject*)'
+        hooks = (', pycpp_detail::ReferenceTypes::traverse, pycpp_detail::ReferenceTypes::clear, '
+                 'pycpp_detail::ReferenceTypes::free')
     cpp = support + '\n'.join(code) + """
 static PyMethodDef pycpp_functions[] = {
     """ + ',\n    '.join(methods) + """
@@ -412,8 +499,7 @@ static int pycpp_register(PyObject* m) {
     } catch (...) { pycpp_detail::translate(); return -1; }
 }
 """
-    return stub, cpp
-
+    return stub, cpp + MODULE % (size, hooks)
 
 
 MODULE = """
@@ -422,7 +508,7 @@ static PyModuleDef_Slot pycpp_exec[] = {
     {0, nullptr}
 };
 static PyModuleDef pycpp_module = {
-    PyModuleDef_HEAD_INIT, "_native", nullptr, 0, pycpp_functions, pycpp_exec
+    PyModuleDef_HEAD_INIT, "_native", nullptr, %s, pycpp_functions, pycpp_exec%s
 };
 PyMODINIT_FUNC PyInit__native() { return PyModuleDef_Init(&pycpp_module); }
 """
