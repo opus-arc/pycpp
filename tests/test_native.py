@@ -33,6 +33,46 @@ class Native(unittest.TestCase):
         self.cmd(sys.executable, '-X', 'dev', '-c', 'import cpp, sys\n' + textwrap.dedent(code))
         ast.parse(self.stub.read_text())
 
+    def test_pair_tuple_conversion(self):
+        self.h.write_text(r"""
+#include <string>
+#include <utility>
+class Samples {
+public:
+    std::pair<int, int> operator[](int i) const { return {i, -i}; }
+    bool get(int i) const { return i > 0; }
+    std::pair<double, bool> echo(const std::pair<double, bool>& x) { return x; }
+};
+inline std::pair<std::string, int> swap_pair(std::pair<int, std::string> x) {
+    return {x.second, x.first};
+}
+inline std::pair<std::string, std::string> bad_text(bool first) {
+    return first ? std::make_pair("\xff", "ok") : std::make_pair("ok", "\xff");
+}
+""")
+        self.check(r"""
+            import unittest
+            raises = unittest.TestCase().assertRaises
+            s = cpp.Samples()
+            assert type(s[9]) is tuple and s[9] == (9, -9)
+            assert s.get(9) is True
+            assert s.echo((1.25, False)) == (1.25, False)
+            assert cpp.swap_pair(x=(4, "é\x00λ")) == ("é\x00λ", 4)
+            for arg in (None, [1, "x"], (), (1,), (1, "a", "b"), (1, 2)):
+                with raises(TypeError): cpp.swap_pair(arg)
+            with raises(OverflowError): cpp.swap_pair((2**80, ""))
+            with raises(TypeError): s.echo((2, 3))
+            for first in (False, True):
+                with raises(UnicodeDecodeError): cpp.bad_text(first)
+        """)
+        stub = self.stub.read_text()
+        self.assertIn('def __getitem__(self, i: int, /) -> tuple[int, int]', stub)
+        self.assertIn('def swap_pair(x: tuple[int, str]) -> tuple[str, int]', stub)
+        self.h.write_text('#include <utility>\nstd::pair<int, int*> unsupported();\n')
+        self.assertIn('unsupported type', self.cmd(CLI, 'sync', fail=True))
+        self.assertEqual(self.stub.read_text(), stub)
+
+
     def test_protocols(self):
         self.h.write_text("""
 #include <vector>

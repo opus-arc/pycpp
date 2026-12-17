@@ -42,7 +42,12 @@ def convert(t, c):
         t = t.get_pointee()
         if not t.is_const_qualified():
             reject(c, 'only const references are supported')
-    if t.spelling.removeprefix('const ').startswith('std::vector<') and t.get_num_template_arguments() == 1:
+    name = t.spelling.removeprefix('const ')
+    if name.startswith('std::pair<') and t.get_num_template_arguments() == 2:
+        first, a = scalar(t.get_template_argument_type(0), c)
+        second, b = scalar(t.get_template_argument_type(1), c)
+        return f'std::pair<{first}, {second}>', f'tuple[{a}, {b}]'
+    if name.startswith('std::vector<') and t.get_num_template_arguments() == 1:
         elem, hint = scalar(t.get_template_argument_type(0), c)
         return f'std::vector<{elem}>', f'list[{hint}]'
     return scalar(t, c)

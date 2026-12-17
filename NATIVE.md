@@ -51,6 +51,12 @@ identity hashing. A class that defines only ordering keeps Python identity equal
 
 The generator supports ordinary signed and unsigned integers, bool, float, double,
 std::string, pycpp::Int and one-dimensional std::vector of the supported scalar types.
+Since 1.4.4, a direct `std::pair<A, B>` of two supported scalar types maps
+to `tuple[A, B]` using the corresponding Python types. For example, a
+`std::pair<int, int>` result from `operator[]` supports `x, y = samples[i]`.
+Pass a two-element tuple for a pair argument. Nested pairs, containers and
+pointers as pair elements are unsupported.
+
 Use values or const references. Input temporaries live for the call. Do not retain
 references to those temporaries. Strings use UTF-8. Vector conversions copy, as does
 iteration, which takes O(n) time and memory at iterator creation. Iterators must produce

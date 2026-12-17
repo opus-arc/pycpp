@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace pycpp_detail {
@@ -98,6 +99,9 @@ template<class T> [[gnu::always_inline]] inline T integer(PyObject* obj) {
     throw std::overflow_error("integer out of range for C++ argument");
 }
 
+template<class T> struct is_pair : std::false_type {};
+template<class A, class B> struct is_pair<std::pair<A, B>> : std::true_type {};
+
 template<class T> T from(PyObject* obj) {
     if constexpr (std::is_same_v<T, pycpp::Int>) {
         if (__builtin_expect(!PyLong_CheckExact(obj), 0)) type_error("expected an exact int");
@@ -117,6 +121,11 @@ template<class T> T from(PyObject* obj) {
         return static_cast<T>(x);
     } else if constexpr (std::is_integral_v<T>) {
         return integer<T>(obj);
+    } else if constexpr (is_pair<T>::value) {
+        if (!PyTuple_Check(obj) || PyTuple_GET_SIZE(obj) != 2)
+            type_error("expected a two-element tuple for std::pair");
+        return {from<typename T::first_type>(PyTuple_GET_ITEM(obj, 0)),
+                from<typename T::second_type>(PyTuple_GET_ITEM(obj, 1))};
     } else {
         // Take a stable snapshot before a conversion can call back into Python.
         PyObject* seq = PySequence_Tuple(obj);
@@ -152,6 +161,19 @@ PyObject* to(T value) {
     else if constexpr (std::is_floating_point_v<T>) return PyFloat_FromDouble(value);
     else if constexpr (std::is_signed_v<T>) return PyLong_FromLongLong(value);
     else return PyLong_FromUnsignedLongLong(value);
+}
+template<class A, class B> PyObject* to(std::pair<A, B> value) {
+    PyObject* result = PyTuple_New(2);
+    if (!result) return nullptr;
+    try {
+        auto* first = to(std::move(value.first));
+        if (!first) throw PythonError{};
+        PyTuple_SET_ITEM(result, 0, first);
+        auto* second = to(std::move(value.second));
+        if (!second) throw PythonError{};
+        PyTuple_SET_ITEM(result, 1, second);
+    } catch (...) { Py_DECREF(result); throw; }
+    return result;
 }
 template<class T> PyObject* to(std::vector<T> values) {
     auto n = length(values.size());
