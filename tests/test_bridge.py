@@ -83,6 +83,27 @@ class Bridge(unittest.TestCase):
         self.call(*PY, 'import example as e; assert e.Node().value()==13')
         self.assertNotIn('later', self.stub.read_text())
 
+    def test_public_field_diagnostic_and_internal_type(self):
+        self.init()
+        stub = self.stub.read_bytes()
+        detail = self.pkg/'storage.hpp'
+        detail.write_text('#pragma once\nstruct State { int count = 0; State *parent = nullptr; };\n')
+        self.bridge.write_text('#include "storage.hpp"\n')
+        error = self.call(CLI, 'sync', 'example', fail=True)
+        self.assertIn('storage.hpp:2:', error)
+        self.assertIn('public data member State::count', error)
+        self.assertIn('separate header', error)
+        self.assertEqual(self.stub.read_bytes(), stub)
+        api = self.pkg/'counter.hpp'
+        api.write_text('#include "storage.hpp"\nclass Counter { State state; public: '
+                       'int tick() { return ++state.count; } };\n')
+        self.bridge.write_text('#include "counter.hpp"\n')
+        self.call(*PY, 'import example; c = example.Counter(); '
+                  'assert c.tick() == 1 and c.tick() == 2 and not hasattr(example, "State")')
+        self.assertIn('class Counter:', self.stub.read_text())
+        self.assertNotIn('State', self.stub.read_text())
+        self.assertIn('storage.hpp', (self.tools/'cache/watch.txt').read_text().splitlines())
+
     def test_parent_move_coexistence_and_clear(self):
         self.init('a')
         self.init('b')

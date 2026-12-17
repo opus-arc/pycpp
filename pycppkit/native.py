@@ -109,6 +109,10 @@ def describe(c):
             continue
         if m.kind == K.DESTRUCTOR:
             continue
+        if m.kind == K.FIELD_DECL:
+            reject(m, f'cannot export public data member {name}::{m.spelling} to Python. '
+                      'Use private storage with public methods, or move the helper type to a '
+                      'separate header included only by the public header')
         if m.kind not in (K.CXX_METHOD, K.CONSTRUCTOR):
             reject(m, 'expected an ordinary public method')
         if (m.is_deleted_method() or m.type.is_function_variadic() or
@@ -143,7 +147,7 @@ def describe(c):
             else convert(m.result_type, m))
         methods[n] = Method(m, n, args, result, hint)
     if declared_ctor and '__init__' not in methods:
-        reject(c, 'no accessible constructor')
+        reject(c, 'no accessible constructor. Put the constructor under public:')
     if iterators and (len(iterators) != 2 or
                       iterators['begin'].result_type != iterators['end'].result_type):
         reject(c, 'begin and end must return the same iterator type')

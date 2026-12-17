@@ -196,12 +196,19 @@ refreshes the compilation database using the previous interpreter. Supply
 
 You can also enter a subdirectory and run init there. The nearest PyCharm project or Git working tree defines the boundary, with pyproject.toml and the current directory as fallbacks. Nested locations are remembered under ~/Library/Application Support/PyCpp/projects on this Mac. The list reads these records and top-level packages without a recursive project scan. After a manual directory rename or a project transfer, run init at the new location to register the development files again. A binary-only checkout needs no init.
 
-## C++ formatting in 1.4.2
+## C++ editing in 1.4.3
 
 PyCharm's **Reformat Code** action and clangd use four spaces per indent
 level by default. Pressing Enter between paired braces keeps the caret
-on the indented line inside the block. These defaults apply to managed
+on the indented line inside the block, including when clangd adds a space
+before the opening brace. These defaults apply to managed
 C++ files. Python formatting, IDE keymaps and other projects are unchanged.
+
+Completion re-ranks clangd's suggestions as you type. Exact names and
+nearby scopes take priority. Try `cout`, `vector` and lowercase `null` for
+`std::cout`, `std::vector` and `nullptr`. An explicit `std::pmr::` scope,
+uppercase `NULL` and matching local names still work. Include the
+appropriate C++ headers yourself. The plugin does not add includes.
 
 When neither the package nor its ancestors provide a `.clang-format` or
 `_clang-format`, init creates a small `.clang-format` in the package. PyCharm

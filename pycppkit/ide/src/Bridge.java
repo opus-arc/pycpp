@@ -7,6 +7,7 @@ import com.intellij.openapi.startup.ProjectActivity;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.redhat.devtools.lsp4ij.*;
 import com.redhat.devtools.lsp4ij.server.*;
+import com.redhat.devtools.lsp4ij.client.features.LSPClientFeatures;
 import java.nio.file.*;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -79,9 +80,14 @@ public final class Bridge implements LanguageServerFactory, DocumentMatcher, Pro
         return pkg != null && enabled(pkg) && TrustedProjects.isTrusted(p);
     }
 
+    @Override public LSPClientFeatures createClientFeatures() {
+        return LanguageServerFactory.super.createClientFeatures().setCompletionFeature(new CppCompletion());
+    }
+
     public StreamConnectionProvider createConnectionProvider(Project p) {
         return new ProcessStreamConnectionProvider(List.of("/usr/bin/xcrun", "clangd",
-            "--background-index", "-j=2", "--header-insertion=never", "--log=error"), p.getBasePath()) {};
+            "--background-index", "-j=2", "--header-insertion=never",
+            "--header-insertion-decorators=false", "--log=error"), p.getBasePath()) {};
     }
 
     public Object execute(Project p, Continuation<? super Unit> unused) {

@@ -4,6 +4,9 @@ import com.intellij.codeInsight.editorActions.enter.EnterHandlerDelegate;
 import com.intellij.ide.impl.TrustedProjects;
 import com.intellij.openapi.actionSystem.DataContext;
 import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.command.CommandEvent;
+import com.intellij.openapi.command.CommandListener;
+import com.intellij.openapi.command.CommandProcessor;
 import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.editor.Editor;
 import com.intellij.openapi.editor.actionSystem.EditorActionHandler;
@@ -29,7 +32,19 @@ public final class BlockCaret implements EnterHandlerDelegate {
             return Result.Continue;
         }
         int line = doc.getLineNumber(at);
-        ApplicationManager.getApplication().invokeLater(() -> restore(editor, line));
+        // Finish before the next keystroke, after all other Enter handlers.
+        // The formatter can also add spaces *before* the opening brace, so
+        // an offset calculated before the edit can land on the following line.
+        var command = CommandProcessor.getInstance().getCurrentCommand();
+        if (command == null) return Result.Continue;
+        var connection = ApplicationManager.getApplication().getMessageBus().simpleConnect();
+        connection.subscribe(CommandListener.TOPIC, new CommandListener() {
+            @Override public void beforeCommandFinished(CommandEvent event) {
+                if (event.getCommand() != command) return;
+                connection.disconnect();
+                restore(editor, line);
+            }
+        });
         return Result.Continue;
     }
 
@@ -38,11 +53,12 @@ public final class BlockCaret implements EnterHandlerDelegate {
                 || editor.getSelectionModel().hasSelection()) return;
         var caret = editor.getCaretModel();
         Document doc = editor.getDocument();
-        int offset = caret.getOffset();
-        if (doc.getLineNumber(offset) != line + 2) return;
+        if (line + 2 >= doc.getLineCount()) return;
         CharSequence text = doc.getCharsSequence();
         int end = doc.getLineEndOffset(line + 1);
-        if (text.subSequence(doc.getLineStartOffset(line + 2), offset).toString().stripLeading().equals("}")
+        int close = doc.getLineStartOffset(line + 2);
+        if (caret.getOffset() >= close
+                && text.subSequence(close, doc.getLineEndOffset(line + 2)).toString().stripLeading().startsWith("}")
                 && text.subSequence(doc.getLineStartOffset(line + 1), end).toString().isBlank()
                 && text.subSequence(doc.getLineStartOffset(line), doc.getLineEndOffset(line))
                        .toString().stripTrailing().endsWith("{")) {

@@ -61,6 +61,11 @@ Use an explicit C++ bulk method for repeated work. A batch of integers can be ac
 Public fields, virtual or static methods, overloaded methods, default arguments on class
 methods, inheritance, class templates, user-defined pointer ownership, and over-aligned
 objects are outside this subset. Keep helpers private. Use a non-throwing destructor.
+For a helper struct with data members or raw pointers, put the struct in a
+separate header. Include it from the public class header, and include only
+the public class header from `pycpp-bridge.hpp`. The helper remains available
+to C++ and its edits are tracked without exposing its fields to Python.
+
 An invalid declaration fails generation with a source location where possible.
 C++ constraints that require template instantiation can fail at compile time.
 A failed build blocks importing an obsolete binary. Restart persistent consoles after changes.
