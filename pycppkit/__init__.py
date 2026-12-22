@@ -16,7 +16,7 @@ from .project import (ENTRY, PUBLIC_ENTRY, INNER_ENTRY, BRIDGE, BRIDGE_FILES, bi
 from .runtime import digest, outputs, prepare, tools_dir
 from .locations import destination, forget, import_hint, initialization, list_packages, locate, move, project_root, remember
 
-VERSION = '1.6.0'
+VERSION = '1.6.1'
 
 
 def output(*cmd):

@@ -145,11 +145,12 @@ is rejected. Duplicate keys or set elements after conversion raise an error.
 
 ### Numeric tables and buffers
 
-Use a standard map for sorted iteration, or `pycpp::dict` for a hash table with
-a built-in hash for tuple, pair and array keys. Both produce ordinary Python
-dictionaries. You can use `using std::map;` or a concrete instantiation of a
-template alias in a public header. Include the generated support header for
-the `pycpp::` aliases. In classic packages its path is `tools/pycpp.hpp`.
+Use `std::map` for sorted iteration and `std::unordered_map` for hashed keys.
+For tuple, pair and array keys, `pycpp::unordered_map` supplies a recursive
+hasher. All three map to Python `dict`. You can use `using std::map;` or a
+concrete instantiation of a template alias in a public header.
+Include the generated support header for the `pycpp::` aliases.
+In classic packages its path is `tools/pycpp.hpp`.
 
 ```cpp
 #include "_pycpp/pycpp.hpp"
@@ -160,7 +161,7 @@ the `pycpp::` aliases. In classic packages its path is `tools/pycpp.hpp`.
 using std::map;
 using std::tuple;
 using std::vector;
-using Positions = pycpp::dict<tuple<int, int>, vector<int>>;
+using Positions = pycpp::unordered_map<tuple<int, int>, vector<int>>;
 
 inline map<int, int> counts(map<int, int> data) { return data; }
 inline Positions index_pairs(Positions data) { return data; }

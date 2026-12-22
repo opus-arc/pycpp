@@ -45,7 +45,7 @@ using std::vector;
 using std::size_t;
 template<class T> using Rows = map<tuple<int, int>, vector<T>>;
 using Counts = map<int, int>;
-using Bins = pycpp::dict<tuple<int, int>, vector<int>>;
+using Bins = pycpp::unordered_map<tuple<int, int>, vector<int>>;
 using Nested = vector<map<int, Rows<std::optional<double>>>>;
 inline Counts counts(Counts x) { return x; }
 inline Rows<int> positions(const Rows<int>& x) { return x; }
@@ -80,8 +80,10 @@ struct Table {
             with raises(OverflowError): cpp.bins({(2, 3): [2**62]})
         """)
         stub = self.stub.read_text()
-        self.assertIn("dict[tuple[int, int], list[int]]", stub)
-        self.assertIn("dict[int, int]", stub)
+        rows = "dict[tuple[int, int], list[int]]"
+        for name in ("positions", "bins"):
+            self.assertIn(f"def {name}(x: {rows}) -> {rows}", stub)
+        self.assertIn("def counts(x: dict[int, int]) -> dict[int, int]", stub)
         self.assertIn("precise(x: float) -> float", stub)
         self.assertIn("single(x: float) -> float", stub)
 

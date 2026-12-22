@@ -40,8 +40,6 @@ template<class K> using unordered_set = std::unordered_set<K, detail::Hash<K>>;
 template<class K, class V> using unordered_multimap = std::unordered_multimap<K, V, detail::Hash<K>>;
 template<class K> using unordered_multiset = std::unordered_multiset<K, detail::Hash<K>>;
 
-// Owned values. Tuple keys use the same recursive hash as unordered_map.
-template<class K, class V> using dict = unordered_map<K, V>;
 template<class T, std::size_t Width> using Matrix = std::vector<std::array<T, Width>>;
 
 struct KeyError {};
