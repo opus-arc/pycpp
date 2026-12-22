@@ -12,7 +12,7 @@ pycpp init example
 
 Use a trusted project with your usual Python environment active. PyCpp uses a private Homebrew environment for generation. It does not install Python dependencies into your project. The first init installs the PyCharm integration for your account. Restart PyCharm once if it is already running. If you use a custom location, set `PYCPP_PYCHARM` to the path of PyCharm.app and optionally `PYCPP_PLUGINS` to the IDE plugins directory. Use `pycpp init --no-ide` for terminal-only development.
 
-## Named packages in 1.4
+## Named packages
 
 Run `pycpp init example` to create the Python package `example`. Edit the
 generated `example/pycpp-bridge.hpp` and create your own headers beside it
@@ -145,6 +145,15 @@ counter.set_value(191)
 assert counter.value() == 191
 ```
 
+PyCpp 1.5 supports keyword arguments, overloads, public fields and nested
+STL containers in the same binding. For a single training call, see
+[bulk conversion](NATIVE.md#measuring-one-training-call) for numeric inputs and
+[borrowed objects](NATIVE.md#borrowed-objects) for nodes that can be deleted.
+
+See [fields and value types](NATIVE.md#fields-and-value-types) for public data,
+static methods and scoped enums. For pair, tuple and array keys, use
+[unordered maps and sets](NATIVE.md#unordered-maps-and-sets).
+
 PyCpp 1.4.8 supports [direct member pointers](NATIVE.md#direct-member-pointers)
 without annotations. If an exported class owns a `Counter counter` member,
 an ordinary `Counter* first() { return &counter; }` method returns a live
@@ -226,6 +235,13 @@ parenthesis, Enter after a comma keeps the next argument at the previous
 argument's indentation. These defaults apply to managed
 C++ files. Python formatting, IDE keymaps and other projects are unchanged.
 
+On an existing blank line, typing the first character applies the surrounding
+indent in the same undo step. Clicking or moving the caret leaves the text alone.
+Wrapped arguments can line up at any column. Backspace and explicit horizontal
+positioning inside indentation let you choose a different column. The local
+fallback reads common clang-format settings and treats strings, comments and
+preprocessor text conservatively. Use clangd Reformat Code for the full style.
+
 Completion re-ranks clangd's suggestions as you type. Exact names and
 nearby scopes take priority. Try `cout`, `vector` and lowercase `null` for
 `std::cout`, `std::vector` and `nullptr`. An explicit `std::pmr::` scope,
@@ -248,12 +264,24 @@ Restart PyCharm once if the plugin was updated while the IDE was open.
 - Edit `pycpp-bridge.hpp` and the headers it includes. Classic packages use `api.hpp` and top-level `api_*.hpp`. Put implementation code in any .cpp, .cc or .cxx under the package. CMake picks up new sources on the next build. The generated directory, dot paths and Python bytecode directories are reserved.
 - In a trusted PyCharm project, editing a public header or a tracked local include triggers an 800 ms debounce. The plugin saves just that document, refreshes the stub and generates bindings without compiling. It leaves global save settings and keymaps alone. On a header error it keeps the last usable stub. Look in the IDE status bar and `example/_pycpp/cache/error.txt` (classic `cpp/tools/cache/error.txt`).
 - Run, Debug and test as usual. The first import in each Python process checks for changes and builds if needed. An invalid interface or failed build stops the import. Restart long-lived Python consoles or kernels after edits. Debugging covers Python.
-- In classic mode, keep `api.hpp` even when it contains zero declarations. Global, non-overloaded functions with named arguments are supported. Use scalar types, std::string and common std::vector types with simple literal defaults. For classes see [native bindings](NATIVE.md). Keep implementation templates, namespaces, unregistered pointers and conditional APIs private. The header validator uses the package directory, selected C++ standard and Apple SDK. Extra CMake options for the implementation can go in `example/_pycpp/options.cmake` (classic `cpp/tools/options.cmake`) on target `_native`.
+- In classic mode, keep `api.hpp` even when it contains zero declarations. Global functions, distinguishable overloads and named arguments are supported. Use scalar types, std::string and common std::vector types with simple literal defaults. For classes see [native bindings](NATIVE.md). Keep implementation templates, namespaces, unregistered pointers and conditional APIs private. The header validator uses the package directory, selected C++ standard and Apple SDK. Extra CMake options for the implementation can go in `example/_pycpp/options.cmake` (classic `cpp/tools/options.cmake`) on target `_native`.
 - Use `pycpp init --package native_cpp` for a name collision. Select that package later by its full path or the same `--package` option. Use `--std 17` to select C++17 instead of C++20, or `--python /path/to/python` to set the initial compilation database. Runtime builds use the importing interpreter.
 
-## Share with Python-only collaborators
+## Share sources and prebuilt packages
 
-**Back up your C++ sources separately.** The default Git view deliberately excludes the editable project. A fresh clone will only contain the importable package. A cleanup such as `git clean -fdx` can delete ignored sources.
+New packages share editable files by default, including implementation files,
+custom formatting and build options. Local tools, caches, generated clangd
+settings and machine paths stay private. Run `pycpp init example` (classic
+`pycpp init`) to refresh a package or resume development in a trusted source
+checkout. Existing 1.4.8 binary-only packages keep their Git rules on refresh.
+
+- Use `pycpp init example --binary-only` to keep editable files local. Back up
+  ignored sources separately. Binary-only checkouts are importable, and require
+  the original headers and implementation to resume development.
+- Use `pycpp init example --share-sources` to include editable files in Git.
+  Check newly visible files before staging them.
+- Both flags apply to classic packages as well. PyCpp leaves custom ignore rules
+  untouched. Switching modes never changes the Git index.
 
 A successful local import publishes a native extension in the package. Before a commit, run your program or use the optional preflight.
 
@@ -262,11 +290,14 @@ pycpp pack example
 git status --short --untracked-files=all -- example/
 ```
 
-The package-local .gitignore admits only the following files for a typical Python 3.11 project.
+A typical Python 3.11 source checkout includes these files.
 
 ```text
 example/
 ├── .gitignore
+├── .clang-format
+├── pycpp-bridge.hpp
+├── src/
 ├── __init__.py
 └── _pycpp/
     ├── __init__.py
@@ -282,7 +313,7 @@ For multiple CPython minor versions on Apple Silicon, run a single command with 
 pycpp pack example --python /path/to/python3.11 --python /path/to/python3.14
 ```
 
-A source edit alone does not rebuild binaries. Do not commit after failed builds or before the new code runs. The tool never stages files, rewrites the Git index, commits or pushes. [Git ignore rules](https://git-scm.com/docs/gitignore) do not hide already tracked files. Init warns and pack reports a failure if private paths remain visible. Check parent ignore rules if the entire package is hidden.
+A source edit alone does not rebuild binaries. Do not commit after failed builds or before the new code runs. The tool never stages files, rewrites the Git index, commits or pushes. [Git ignore rules](https://git-scm.com/docs/gitignore) do not hide already tracked files. Init warns and pack reports a failure if private paths remain visible. Inspect a hidden file with `git check-ignore -v --no-index path`. Review reported parent or global rules and remove tracked local files from the index after checking them. On a restored checkout, pack every committed ABI to verify it against your sources. A modified or uncommitted extension must be moved aside before restoration.
 
 ## Undo a mistaken init
 

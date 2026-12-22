@@ -57,7 +57,7 @@ class Cooperation(unittest.TestCase):
         self.assertEqual(events, ['generate', 'build'])
         stub = pkg/'__init__.pyi'
         self.assertIn('class Counter:', stub.read_text())
-        self.assertIn('def add(self, n: int, /) -> int:', stub.read_text())
+        self.assertIn('def add(self, /, n: int) -> int:', stub.read_text())
         before = log.read_bytes(), stub.stat().st_mtime_ns
         self.call(CLI, 'sync')
         self.call(*check)
@@ -101,3 +101,29 @@ class Cooperation(unittest.TestCase):
         self.assertFalse((left/'__init__.pyi').exists())
         self.assertTrue((right/'tools/pycpp.json').is_file())
         self.call(*PY, 'from right import cpp; assert cpp.Counter().add(4)==8')
+
+    def test_signature_edits_and_implementation_failure(self):
+        pkg = self.counter()
+        header, source, stub = pkg/'api.hpp',pkg/'api.cpp',pkg/'__init__.pyi'
+        self.call(*PY,'import cpp; assert cpp.Counter().add(n=2)==2')
+        before = stub.stat().st_mtime_ns
+        source.write_text(source.read_text().replace('1 * n','3 * n'))
+        self.call(*PY,'import cpp; assert cpp.Counter().add(n=2)==6')
+        self.assertEqual(before,stub.stat().st_mtime_ns)
+        header.write_text('class Counter { public: int bump(int x, int delta=2); };')
+        source.write_text('#include "api.hpp"\nint Counter::bump(int x,int delta){return x+delta;}')
+        self.call(CLI,'sync')
+        self.assertIn('def bump(self, /, x: int, delta: int = 2)',stub.read_text())
+        self.call(*PY,'import cpp; assert cpp.Counter().bump(delta=1,x=3)==4')
+        valid = (stub.read_bytes(),next(pkg.glob('_native*.so')).read_bytes())
+        source.write_text('#include "api.hpp"\nint Counter::bump(int x,int delta){ return missing; }')
+        self.assertIn('missing',self.call(*PY,'import cpp',fail=True))
+        self.assertEqual(valid,(stub.read_bytes(),next(pkg.glob('_native*.so')).read_bytes()))
+        header.write_text('class Counter { public: int bump(; };')
+        self.call(CLI,'sync',fail=True)
+        self.call(*PY,'import cpp',fail=True)
+        self.assertEqual(valid[0],stub.read_bytes())
+        header.write_text('class Counter { public: int bump() {return 9;} };')
+        source.write_text('#include "api.hpp"\n')
+        self.call(*PY,'import cpp; assert cpp.Counter().bump()==9')
+        self.assertIn('def bump(self, /)',stub.read_text())

@@ -31,39 +31,6 @@ inline PyObject* translate(PyObject* key = nullptr) noexcept {
     throw PythonError{};
 }
 
-// Keyword values follow the positional values in the vectorcall argument array.
-// Keep the common positional path allocation-free, with no name lookup.
-[[gnu::noinline]] inline void keywords(const char* name, PyObject* const* args,
-        Py_ssize_t n, PyObject* kw, const char* const* keys, Py_ssize_t count,
-        Py_ssize_t required, PyObject** out) {
-    if (n > count) {
-        PyErr_Format(PyExc_TypeError, "%s() takes at most %zd arguments", name, count);
-        throw PythonError{};
-    }
-    for (Py_ssize_t i = 0; i < count; ++i) out[i] = i < n ? args[i] : nullptr;
-    for (Py_ssize_t j = 0; j < PyTuple_GET_SIZE(kw); ++j) {
-        PyObject* key = PyTuple_GET_ITEM(kw, j);
-        Py_ssize_t i = 0;
-        for (; i < count; ++i) {
-            if (PyUnicode_CompareWithASCIIString(key, keys[i]) == 0) break;
-            if (PyErr_Occurred()) throw PythonError{};
-        }
-        if (i == count || out[i]) {
-            PyErr_Format(PyExc_TypeError, "%s() got %s argument '%U'", name,
-                         i == count ? "an unexpected" : "multiple values for", key);
-            throw PythonError{};
-        }
-        out[i] = args[n + j];
-    }
-    for (Py_ssize_t i = 0; i < required; ++i) {
-        if (!out[i]) {
-            PyErr_Format(PyExc_TypeError, "%s() missing argument '%s'", name, keys[i]);
-            throw PythonError{};
-        }
-    }
-}
-
-
 template<class T> [[gnu::always_inline]] inline T integer(PyObject* obj) {
     static_assert(std::is_integral_v<T> && sizeof(T) <= sizeof(long long));
 #if defined(PyUnstable_Long_IsCompact) && defined(PyUnstable_Long_CompactValue) && !defined(PYCPP_PORTABLE_LONG)
@@ -112,6 +79,34 @@ template<class T, class A> struct is_vector<std::vector<T, A>> : std::true_type 
 template<class T> struct Container;
 template<class V> V read_vector(PyObject* obj);
 
+template<class T> T from(PyObject* obj);
+
+// Build the path only on failure. Preserve user exceptions raised by conversion
+// hooks. Numeric range errors stay OverflowError at the Python boundary.
+[[noreturn, gnu::noinline]] inline void element_error(const char* part, Py_ssize_t i) {
+    try {
+        throw;
+    } catch (const PythonError&) {
+        auto* error = PyErr_Occurred();
+        if (error == PyExc_TypeError || error == PyExc_OverflowError || error == PyExc_ValueError) {
+            PyObject *type=nullptr, *value=nullptr, *tb=nullptr;
+            PyErr_Fetch(&type,&value,&tb);
+            PyErr_Format(type,"%s[%zd] -> %S",part,i,value ? value : Py_None);
+            Py_XDECREF(type); Py_XDECREF(value); Py_XDECREF(tb);
+        }
+        throw;
+    } catch (const std::overflow_error& e) {
+        throw std::overflow_error(std::string(part)+"["+std::to_string(i)+"] -> "+e.what());
+    } catch (const std::invalid_argument& e) {
+        throw std::invalid_argument(std::string(part)+"["+std::to_string(i)+"] -> "+e.what());
+    }
+}
+
+template<class T> inline T element(PyObject* obj, const char* part, Py_ssize_t i) {
+    try { return from<T>(obj); }
+    catch (...) { element_error(part, i); }
+}
+
 template<class T> T from(PyObject* obj) {
     if constexpr (std::is_same_v<T, pycpp::Int>) {
         if (__builtin_expect(!PyLong_CheckExact(obj), 0)) type_error("expected an exact int");
@@ -134,8 +129,8 @@ template<class T> T from(PyObject* obj) {
     } else if constexpr (is_pair<T>::value) {
         if (!PyTuple_Check(obj) || PyTuple_GET_SIZE(obj) != 2)
             type_error("expected a two-element tuple for std::pair");
-        return {from<typename T::first_type>(PyTuple_GET_ITEM(obj, 0)),
-                from<typename T::second_type>(PyTuple_GET_ITEM(obj, 1))};
+        return {element<typename T::first_type>(PyTuple_GET_ITEM(obj, 0), "pair", 0),
+                element<typename T::second_type>(PyTuple_GET_ITEM(obj, 1), "pair", 1)};
     } else if constexpr (is_vector<T>::value) {
         return read_vector<T>(obj);
     } else return Container<T>::read(obj);
@@ -163,8 +158,10 @@ PyObject* to(T value) {
     else if constexpr (std::is_signed_v<T>) return PyLong_FromLongLong(value);
     else return PyLong_FromUnsignedLongLong(value);
 }
-template<class T> auto to(const T& value) -> decltype(Container<T>::write(value)) {
-    return Container<T>::write(value);
+// An adaptor must be drained to read its elements. Move disposable results
+// into the converter and copy live objects exactly once.
+template<class T> auto to(T&& value) -> decltype(Container<std::decay_t<T>>::write(std::forward<T>(value))) {
+    return Container<std::decay_t<T>>::write(std::forward<T>(value));
 }
 template<class T, class A> PyObject* to(const std::vector<T, A>& values);
 template<class T, class A> PyObject* to(std::vector<T, A>&& values);
@@ -309,7 +306,7 @@ template<class T> struct Box {
     static PyObject* fast_new(PyObject* cls, PyObject* const* args, size_t nargs, PyObject* names) {
         if (Py_EnterRecursiveCall(" while calling a Python object")) return nullptr;
         auto* obj = Construct(reinterpret_cast<PyTypeObject*>(cls), args, PyVectorcall_NARGS(nargs),
-                              names && PyTuple_GET_SIZE(names));
+                              names, false);
         Py_LeaveRecursiveCall();
         return obj;
     }
@@ -338,6 +335,76 @@ template<class T> struct Box {
         }
         if (PyModule_AddObject(module, name, cls) < 0) { Py_DECREF(cls); return -1; }
         return 0;
+    }
+};
+} // namespace pycpp_detail
+
+namespace pycpp_detail {
+// Bind an overload without converting (or consuming) any Python argument.
+// Constructors receive a keyword dict, vectorcall receives a tuple of names.
+[[gnu::noinline]] inline bool bind(PyObject* const* args, Py_ssize_t n, PyObject* kw, bool dict,
+                 const char* const* keys, int count, int required, PyObject** out) {
+    if (n > count) return false;
+    for (int i=0; i<count; ++i) out[i] = i<n ? args[i] : nullptr;
+    if (kw && dict) {
+        Py_ssize_t seen=0;
+        for (int i=static_cast<int>(n); i<count; ++i) {
+            out[i] = PyDict_GetItemString(kw, keys[i]);
+            seen += out[i]!=nullptr;
+        }
+        if (seen!=PyDict_Size(kw)) return false;
+    } else if (kw) {
+        for (Py_ssize_t j=0; j<PyTuple_GET_SIZE(kw); ++j) {
+            auto* key=PyTuple_GET_ITEM(kw,j);
+            int i=0;
+            while (i<count && PyUnicode_CompareWithASCIIString(key, keys[i])!=0) {
+                if (PyErr_Occurred()) throw PythonError{};
+                ++i;
+            }
+            if (i==count || out[i]) return false;
+            out[i]=args[n+j];
+        }
+    }
+    for (int i=0; i<required; ++i) if (!out[i]) return false;
+    return true;
+}
+
+// A class-level read is a fresh snapshot, including when C++ mutates the
+// static member. Keep the native type immutable. Writes go through set_name.
+struct StaticField {
+    PyObject_HEAD
+    getter read;
+    const char* name;
+    static PyObject* refuse(PyTypeObject*, PyObject*, PyObject*) {
+        PyErr_SetString(PyExc_TypeError, "internal field descriptor");
+        return nullptr;
+    }
+    static PyObject* get(PyObject* self, PyObject*, PyObject* owner) {
+        auto* field=reinterpret_cast<StaticField*>(self);
+        if (!owner || !PyType_Check(owner) ||
+            PyDict_GetItemString(reinterpret_cast<PyTypeObject*>(owner)->tp_dict,field->name)!=self) {
+            PyErr_SetString(PyExc_TypeError, "invalid descriptor owner");
+            return nullptr;
+        }
+        return field->read(owner, nullptr);
+    }
+    static int publish(PyObject* module, const char* cls, const char* name, getter read) {
+        PyType_Slot slots[]={{Py_tp_new, reinterpret_cast<void*>(refuse)}, {Py_tp_descr_get, reinterpret_cast<void*>(get)}, {0,nullptr}};
+        PyType_Spec spec={"_native.StaticField",sizeof(StaticField),0,Py_TPFLAGS_DEFAULT,slots};
+        auto* t=reinterpret_cast<PyTypeObject*>(PyType_FromSpec(&spec));
+        if (!t) return -1;
+        auto* field=reinterpret_cast<StaticField*>(t->tp_alloc(t,0));
+        Py_DECREF(t);
+        if (!field) return -1;
+        field->read=read;
+        field->name=name;
+        auto* target=reinterpret_cast<PyTypeObject*>(PyObject_GetAttrString(module, cls));
+        if (!target) { Py_DECREF(field); return -1; }
+        int rc=PyDict_SetItemString(target->tp_dict,name,reinterpret_cast<PyObject*>(field));
+        PyType_Modified(target);
+        Py_DECREF(field);
+        Py_DECREF(target);
+        return rc;
     }
 };
 } // namespace pycpp_detail

@@ -10,11 +10,13 @@ import shutil
 import subprocess
 import sys
 
-from .project import ENTRY, PUBLIC_ENTRY, clear, check_paths, install_files, matches, validate_init
+from .project import (ENTRY, PUBLIC_ENTRY, INNER_ENTRY, BRIDGE, BRIDGE_FILES, binary_rules,
+                      local_file, read_json, clear, check_paths, install_files, matches,
+                      select_rules, validate_init)
 from .runtime import digest, outputs, prepare, tools_dir
 from .locations import destination, forget, import_hint, initialization, list_packages, locate, move, project_root, remember
 
-VERSION = '1.4.8'
+VERSION = '1.5.0'
 
 
 def output(*cmd):
@@ -41,6 +43,7 @@ def brew_tool(name):
 
 def init(root, pkg, opts, bridge=False):
     kind = validate_init(pkg, opts.adopt, bridge)
+    rules = select_rules(pkg, bridge, opts.share_sources)
     import pybind11
     sdk = output('/usr/bin/xcrun', '--show-sdk-path')
     clang = output('/usr/bin/xcrun', '-f', 'clang++')
@@ -55,7 +58,7 @@ def init(root, pkg, opts, bridge=False):
     output(py, '-I', '-c', 'import sys; assert sys.version_info >= (3, 9), "Python 3.9+ required"')
     generator = hashlib.sha256((std + clang + sdk + output(clang, '--version')).encode())
     for file in ('generate.py', 'native.py', 'native.hpp', 'bulk.hpp', 'references.hpp',
-                 'members.hpp', 'containers.hpp', 'pycpp.hpp'):
+                 'members.hpp', 'containers.hpp', 'adaptors.hpp', 'values.hpp', 'pycpp.hpp'):
         generator.update(Path(__file__).with_name(file).read_bytes())
     version = generator.hexdigest()
     prefix = tool_prefix()
@@ -69,53 +72,119 @@ def init(root, pkg, opts, bridge=False):
         from .pycharm import setup
         setup()
     pkg.parent.mkdir(parents=True, exist_ok=True)
-    install_files(pkg, kind, cfg, bridge)
+    install_files(pkg, kind, cfg, bridge, rules)
     remember(root, pkg)
     subprocess.run([py, '-I', str(tools_dir(pkg)/'runtime.py')], check=True)
     print(f'{pkg} ready · C++{std} · {import_hint(root, pkg)} · {py}')
     check_git(pkg, strict=False)
-    print('Back up local C++ sources separately. Run or use pycpp pack before sharing.')
+    if rules == binary_rules(bridge):
+        print('Back up local C++ sources separately. Run pycpp pack before sharing.')
+    elif rules is None:
+        print('Custom Git rules unchanged. Run pycpp pack and review git status -uall before sharing.')
+    else:
+        print('Sources are shared by default. Run pycpp pack and review git status -uall before sharing.')
+
+
+def package_files(pkg, bridge):
+    for root, dirs, files in os.walk(pkg):
+        folder = Path(root)
+        for d in dirs[:]:
+            name = str((folder/d).relative_to(pkg))
+            if d == '.git' or local_file(name, bridge) or (folder/d).is_symlink():
+                dirs.remove(d)
+                if (folder/d).is_symlink():
+                    yield name
+        for f in files:
+            yield str((folder/f).relative_to(pkg))
 
 
 def check_git(pkg, strict):
     if not shutil.which('git'):
         return
-    inside = subprocess.run(['git', '-C', str(pkg.parent), 'rev-parse', '--is-inside-work-tree'],
-                            capture_output=True, text=True)
-    if inside.returncode:
+    git = ['git', '-C', str(pkg)]
+    if subprocess.run([*git, 'rev-parse', '--is-inside-work-tree'], capture_output=True).returncode:
         return
-    paths = output('git', '-C', str(pkg.parent), 'ls-files', '-z', '--cached', '--others', '--exclude-standard',
-                   '--', pkg.name + '/').split('\0')
-    visible = {p[len(pkg.name)+1:] for p in paths if p}
-    out_dir = outputs(pkg)
-    public = {'.gitignore', '__init__.py'}
-    public.update(str((out_dir/name).relative_to(pkg)) for name in ('__init__.py', '__init__.pyi'))
-    public.update(str(p.relative_to(pkg)) for p in out_dir.glob('_native.cpython-*-darwin.so')
-                  if re.fullmatch(r'_native\.cpython-3\d+t?-darwin\.so', p.name))
-    # A prior ABI can have been retired by this build but remain in the index until git add -A.
-    visible = {n for n in visible if (pkg/n).exists() or (pkg/n).is_symlink()}
+    def paths(*args):
+        data = subprocess.check_output([*git, 'ls-files', '-z', *args, '--', '.'])
+        return set(os.fsdecode(data).split('\0')) - {''}
+
+    tracked = paths('--cached')
+    visible = tracked | paths('--others', '--exclude-standard')
+    bridge = outputs(pkg) != pkg
+    def local(name):
+        if name == '.clangd':
+            return matches(pkg/name, (BRIDGE_FILES if bridge else BRIDGE)[name])
+        return local_file(name, bridge)
+    out = outputs(pkg)
+    shared = {'.gitignore', '__init__.py'}
+    shared.update(str((out/n).relative_to(pkg)) for n in ('__init__.py', '__init__.pyi'))
+    if matches(pkg/'.gitignore', binary_rules(bridge)):
+        shared.update(str(p.relative_to(pkg)) for p in out.glob('_native.cpython-*-darwin.so')
+                      if re.fullmatch(r'_native\.cpython-3\d+t?-darwin\.so', p.name))
+        # A retired ABI can still be in the index until the next git add -A.
+        leaks = {n for n in visible - shared if os.path.lexists(pkg/n)}
+    else:
+        shared.update(n for n in package_files(pkg, bridge) if not local(n))
+        shared.add('pycpp-bridge.hpp' if bridge else 'api.hpp')
+        leaks = {n for n in visible if local(n)}
+    request = b''.join(os.fsencode(n) + b'\0' for n in sorted(shared | leaks))
+    result = subprocess.run([*git, 'check-ignore', '-v', '--no-index', '-z', '--stdin'],
+                            input=request, capture_output=True)
+    if result.returncode not in (0, 1):
+        raise ValueError(os.fsdecode(result.stderr))
+    parts = iter(os.fsdecode(result.stdout).split('\0'))
+    rules = {n: f'{src}:{line} ({pattern})' for src, line, pattern, n in zip(parts, parts, parts, parts)
+             if not pattern.startswith('!')}
     issues = []
-    if visible - public:
-        issues.append('private files still tracked or visible to Git: ' + ', '.join(sorted(visible - public)[:8]))
-    if public - visible:
-        issues.append('files hidden by other Git rules: ' + ', '.join(sorted(public - visible)))
+    for n in sorted(leaks):
+        reason = rules.get(n, 'no active exclusion')
+        fix = 'review and untrack with git rm --cached' if n in tracked else 'restore the package ignore rule'
+        issues.append(f'Local development file {pkg/n} [{reason}]. {fix} {n!r}.')
+    for n in sorted(shared):
+        if not os.path.lexists(pkg/n):
+            issues.append(f'Missing {pkg/n}. Restore the file before packing.')
+        elif n in rules or n not in visible:
+            issues.append(f'Hidden shared file {pkg/n} [{rules.get(n, "check parent Git rules")}]. '
+                          'Adjust the indicated rule or its parent directory.')
     if issues:
-        note = ' / '.join(issues) + '. Review git status before sharing. The index was not changed.'
+        note = '\n'.join(issues[:16]) + '\nReview git status -uall. The index was not changed.'
         if strict:
             raise ValueError(note)
         print('Warning: ' + note, file=sys.stderr)
+
+
+def check_delivery(pkg):
+    tools, out = tools_dir(pkg), outputs(pkg)
+    bridge = out != pkg
+    if bridge and not matches(out/'__init__.py', INNER_ENTRY):
+        raise ValueError(f'Missing or changed {out}/__init__.py. Restore it before packing.')
+    for path in (pkg/'.gitignore', pkg/('pycpp-bridge.hpp' if bridge else 'api.hpp'), out/'__init__.pyi'):
+        if not path.is_file() or path.is_symlink():
+            raise ValueError(f'Missing or unexpected {path}. Run pycpp init after restoring sources.')
+    state = read_json(tools/'cache/generation.json')
+    if state.get('stub') != digest(out/'__init__.pyi'):
+        raise ValueError(f'Unverified stub {out}/__init__.pyi. Restore the generated file or run sync.')
+    for name in package_files(pkg, bridge):
+        p = pkg/name
+        if p.suffix in ('.so', '.dylib', '.pyd') and (p.is_symlink() or p.parent != out
+                or not re.fullmatch(r'_native\.cpython-3\d+t?-darwin\.so', p.name)):
+            raise ValueError(f'Unverified extension {p}. Move it aside before sharing.')
 
 
 def pack(pkg, interpreters):
     out_dir = outputs(pkg)
     if not matches(pkg/'__init__.py', ENTRY if out_dir == pkg else PUBLIC_ENTRY) or not (tools_dir(pkg)/'pycpp.json').is_file():
         raise ValueError('Run pycpp init in your source checkout first.')
+    check_delivery(pkg)
     for py in interpreters or [shutil.which('python') or shutil.which('python3') or sys.executable]:
         subprocess.run([py, '-I', '-c',
                         'import sys,importlib; sys.path.insert(0,sys.argv[2]); '
                         'importlib.import_module(sys.argv[1])', pkg.name, str(pkg.parent)], check=True)
+    check_delivery(pkg)
     check_git(pkg, strict=True)
     files = json.loads((tools_dir(pkg)/'cache/exports.json').read_text())['files']
+    if not files:
+        raise ValueError('No verified extension. Rebuild the required interpreters.')
     for module in out_dir.glob('_native.cpython-*-darwin.so'):
         if module.is_symlink() or not module.is_file() or files.get(module.name) != digest(module):
             raise ValueError(f'Unverified extension {module}. Move it aside before sharing.')
@@ -133,7 +202,7 @@ def main():
     for action, description in (
             ('init', 'create or refresh the project and set up PyCharm'),
             ('move', 'move a development package inside this project'),
-            ('pack', 'build and check import-only files for teammates'),
+            ('pack', 'build and check sources and Python deliverables for teammates'),
             ('clear', 'remove generated files and untouched starters, preserve your sources'),
             ('disable', 'pause generation and import without removing the bridge'),
             ('sync', 'refresh bindings and stubs without compiling')):
@@ -155,6 +224,11 @@ def main():
         if action == 'init':
             parser.add_argument('--std', choices=('17', '20'))
             parser.add_argument('--adopt', action='store_true', help='adopt a source folder or classic api.hpp package')
+            sharing = parser.add_mutually_exclusive_group()
+            sharing.add_argument('--share-sources', action='store_true', default=None,
+                                 help='include editable sources in Git (default for new packages)')
+            sharing.add_argument('--binary-only', dest='share_sources', action='store_false',
+                                 help='keep editable sources local using the managed Git rules')
         if action == 'pack':
             parser.add_argument('--python', action='append', help='target CPython (repeat for additional ABIs)')
         if action == 'clear':

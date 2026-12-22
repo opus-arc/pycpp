@@ -159,24 +159,129 @@ class Project(unittest.TestCase):
         self.call(CLI, 'clear')
         self.assertEqual((external/'build.ninja').read_text(), 'keep')
 
-    def test_force_tracked_source_warns(self):
+    def test_tracked_source_and_ignored_local_config(self):
         self.call('git', 'init', '-q')
         self.init()
-        self.call('git', 'add', '-f', 'cpp/api.cpp')
-        self.assertIn('private files', self.init())
-        self.assertIn('private files', self.call(CLI, 'pack', '--python', sys.executable, fail=True))
-        self.assertIn('cpp/api.cpp', self.call('git', 'ls-files'))
+        self.call('git', 'add', 'cpp/api.cpp')
+        self.assertNotIn('Warning:', self.init())
+        rules = self.cpp/'.gitignore'
+        original = rules.read_text()
+        rules.write_text(original + '!/tools/pycpp.json\n')
+        self.call('git', 'add', 'cpp/tools/pycpp.json')
+        rules.write_text(original)
+        self.assertIn('git rm --cached', self.init())
+        message = self.call(CLI, 'pack', '--python', sys.executable, fail=True)
+        self.assertIn('tools/pycpp.json', message)
+        self.assertIn('.gitignore:', message)
+        self.assertEqual(self.call('git', 'ls-files').splitlines(), ['cpp/api.cpp', 'cpp/tools/pycpp.json'])
+
+    def test_parent_and_custom_rules(self):
+        self.call('git', 'init', '-q')
+        self.init()
+        rules = self.cpp/'.gitignore'
+        original = rules.read_text()
+        rules.write_text(original + 'handmade.*\n')
+        (self.cpp/'handmade.zz').write_text('user')
+        self.assertIn('handmade.*', self.init())
+        for flag in ('--binary-only', '--share-sources'):
+            self.assertIn('Custom', self.init(flag, fail=True))
+        self.assertEqual(rules.read_text(), original + 'handmade.*\n')
+        (self.root/'.gitignore').write_text('cpp/\n')
+        self.assertIn('.gitignore:1 (cpp/)', self.init())
+        (self.root/'.gitignore').unlink()
+        rules.write_text(original)
+        exclude = self.root/'my excludes'
+        exclude.write_text('*.zz\n')
+        self.call('git', 'config', 'core.excludesFile', str(exclude))
+        self.assertIn('my excludes:1', self.call(CLI, 'pack', '--python', sys.executable, fail=True))
+        exclude.write_text('')
+        (self.cpp/'_native.bad.so').write_text('fake')
+        self.assertIn('Unverified extension', self.call(CLI, 'pack', '--python', sys.executable, fail=True))
+
+    def test_migrate_both_layouts_and_restore(self):
+        self.call('git', 'init', '-q')
+        (self.root/'.gitignore').write_text('*.so\n')
+        # Read exact historical templates from the package under test.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        try:
+            from pycppkit.project import IGNORE_148, BRIDGE_IGNORE_148, OLD_IGNORE
+        finally:
+            sys.path.pop(0)
+        for name, tools, legacy in [('cpp', 'tools', IGNORE_148), ('demo', '_pycpp', BRIDGE_IGNORE_148)]:
+            pkg = self.root/name
+            self.init(*([] if name == 'cpp' else [name]))
+            rules = pkg/'.gitignore'
+            for text in ([OLD_IGNORE, legacy] if name == 'cpp' else [legacy]):
+                rules.write_text(text)
+                if text == legacy:
+                    stamp = rules.stat().st_mtime_ns
+                    self.assertIn('Back up local C++ sources', self.init(name))
+                    self.assertEqual(rules.stat().st_mtime_ns, stamp)
+                    self.assertEqual(rules.read_text(), legacy)
+                    self.call(CLI, 'pack', name, '--python', sys.executable)
+                    header = 'api.hpp' if name == 'cpp' else 'pycpp-bridge.hpp'
+                    self.call('git', 'check-ignore', name+'/'+header)
+                self.assertIn('become visible', self.init(name, '--share-sources'))
+                stamp = rules.stat().st_mtime_ns
+                self.assertNotIn('become visible', self.init(name))
+                self.assertEqual(stamp, rules.stat().st_mtime_ns)
+            for item in ('sub/a/b/c/file.incxx', tools+'/options.cmake', tools+'/manual.notes'):
+                path = pkg/item
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('# my file\n')
+            self.call(CLI, 'pack', name, '--python', sys.executable)
+            self.assertIn('cache/', self.call('git','check-ignore','-v','--no-index',name+'/'+tools+'/cache/owner.json'))
+            self.assertIn('file.incxx', self.call('git','status','--short','-uall'))
+            self.assertFalse(self.call('git','ls-files'))
+        self.call('git', 'add', '.')
+        self.call('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                  '-c', 'commit.gpgsign=false', 'commit', '-qm', 'source')
+        tree = self.call('git', 'ls-tree', '-r', '--name-only', 'HEAD')
+        for name in ('file.incxx', 'options.cmake', 'manual.notes', '-darwin.so'):
+            self.assertEqual(tree.count(name), 2, tree)
+        for name in ('/cache/', 'runtime.py', 'pycpp.json', 'CMakeLists.txt'):
+            self.assertNotIn(name, tree)
+        clone = self.root/'clone'
+        self.call('git', 'clone', '-q', '--no-local', '.', clone)
+        self.call(sys.executable, '-BS', '-c', 'import cpp, demo; assert cpp.lerp(2, 6) == 4', cwd=clone)
+        for name in ('cpp','demo'):
+            stub = (clone/name if name == 'cpp' else clone/name/'_pycpp')/'__init__.pyi'
+            saved = stub.read_bytes()
+            stub.write_bytes(saved + b'# local edits\n')
+            self.assertIn('Uncommitted generated file', self.init(name, cwd=clone, fail=True))
+            self.assertEqual(stub.read_bytes(), saved + b'# local edits\n')
+            stub.write_bytes(saved)
+            self.init(name, cwd=clone)
+            self.call(CLI, 'pack', name, '--python', sys.executable, cwd=clone)
+            self.call(CLI, 'move', name, 'deep', '--no-ide', '--python', sys.executable, cwd=clone)
+            self.call(CLI, 'clear', 'deep/'+name, cwd=clone)
+            self.assertTrue((clone/'deep'/name/'sub/a/b/c/file.incxx').exists())
+
+    def test_binary_only_tracked_source(self):
+        self.call('git', 'init', '-q')
+        self.init('lib', '--binary-only')
+        rules = self.root/'lib/.gitignore'
+        private = rules.read_bytes()
+        self.call('git', 'add', '-f', 'lib/pycpp-bridge.hpp')
+        self.assertIn('git rm --cached', self.init('lib'))
+        self.assertIn('pycpp-bridge.hpp', self.call(CLI, 'pack', 'lib', '--python', sys.executable, fail=True))
+        self.assertEqual(rules.read_bytes(), private)
+        self.assertNotIn('Warning:', self.init('lib', '--share-sources'))
+        self.assertIn('git rm --cached', self.init('lib', '--binary-only'))
+        self.assertEqual(rules.read_bytes(), private)
+        self.assertEqual(self.call('git', 'ls-files').splitlines(), ['lib/pycpp-bridge.hpp'])
 
     def test_import_only_checkout(self):
         self.call('git', 'init', '-q')
         (self.root/'.gitignore').write_text('*.so\n')
-        self.init()
+        self.init('--binary-only')
         self.call(CLI, 'pack', '--python', sys.executable)
         self.call('git', 'add', 'cpp')
         self.call('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                   '-c', 'commit.gpgsign=false', 'commit', '-qm', 'test')
         clone = self.root/'clone'
         self.call('git', 'clone', '-q', '--no-local', '.', clone)
+        self.assertIn('Import-only', self.init(cwd=clone, fail=True))
         names = sorted(p.name for p in (clone/'cpp').iterdir())
         self.assertEqual(names[:3], ['.gitignore', '__init__.py', '__init__.pyi'])
         self.assertEqual(len(names), 4)
@@ -243,8 +348,9 @@ class Project(unittest.TestCase):
             self.call(CLI, 'pack', package, '--python', sys.executable)
         self.call('git', 'add', '.')
         paths = self.call('git', 'ls-files').splitlines()
-        self.assertEqual(len(paths), 8, paths)
-        self.assertFalse(any(f.endswith(('.cpp','.hpp')) or '/tools/' in f for f in paths))
+        self.assertIn('audio/voices/cpp/tools/options.cmake', paths)
+        self.assertIn('audio/voices/cpp/tones.cpp', paths)
+        self.assertFalse(any('/cache/' in f or f.endswith(('runtime.py', 'pycpp.json')) for f in paths))
         clone = self.root/'delivery'
         self.call('git', 'checkout-index', '-a', f'--prefix={clone}/')
         run_pair('audio.voices', clone)
@@ -297,6 +403,31 @@ class Project(unittest.TestCase):
         self.assertIn('mix/fx', self.call(CLI, 'ls'))
         self.call(CLI, 'clear', 'mix/fx')
         self.assertIn('No managed', self.call(CLI, 'ls'))
+
+    def test_pack_refuses_missing_or_changed_deliverables(self):
+        self.call('git','init','-q')
+        self.init('named')
+        pkg = self.root/'named'
+        tools = pkg/'_pycpp'
+        args = [CLI,'pack','named','--python',sys.executable]
+        self.call(*args)
+        for path in [pkg/'.gitignore', tools/'__init__.py', tools/'__init__.pyi',pkg/'pycpp-bridge.hpp']:
+            saved = path.read_bytes()
+            path.unlink()
+            self.assertIn(path.name,self.call(*args,fail=True))
+            path.write_bytes(saved)
+        ext = next(tools.glob('_native*.so'))
+        saved = ext.read_bytes()
+        ext.write_bytes(b'unknown')
+        self.assertIn(ext.name,self.call(*args,fail=True))
+        self.assertEqual(ext.read_bytes(),b'unknown')
+        ext.write_bytes(saved)
+        stub = tools/'__init__.pyi'
+        stub.write_text(stub.read_text()+'# custom\n')
+        self.init('named',fail=True)
+        self.call(CLI,'sync','named',fail=True)
+        self.assertTrue(stub.read_text().endswith('# custom\n'))
+        self.assertFalse(self.call('git','ls-files'))
 
 
 if __name__ == '__main__':

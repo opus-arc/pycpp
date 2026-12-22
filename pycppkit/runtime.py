@@ -83,6 +83,9 @@ def sync(pkg, cfg, via):
         new = json.loads(p.stdout)
         if inputs(pkg, new['deps']) != new['inputs']:
             continue
+        for path, field in ((stub, 'stub'), (cpp, 'cpp')):
+            if path.is_symlink() or (path.exists() and old.get(field) and old[field] != digest(path)):
+                raise ImportError(f'pycpp: modified generated file {path}. Move it aside before syncing.')
         updated_cpp = write(cpp, new.pop('cpp'))
         updated_stub = write(stub, new.pop('stub'))
         write(cache / 'inputs.txt', '\n'.join(new['inputs']) + '\n')
@@ -190,8 +193,9 @@ def export(pkg, module):
            digest(tools/'CMakeLists.txt'), json.loads(state['tag'][4])[-1]]
     revision = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
     files = previous.get('files', {})
+    restored = previous.get('restored', {})
     target = output/module.name
-    if target.is_symlink() or (target.exists() and digest(target) != files.get(target.name)):
+    if target.is_symlink() or (target.exists() and digest(target) != files.get(target.name, restored.get(target.name))):
         raise ImportError(f'pycpp: unexpected or changed {target}. Move it aside before rebuilding.')
     if previous.get('revision') != revision:
         for p in output.glob('_native.cpython-*-darwin.so'):
@@ -202,7 +206,8 @@ def export(pkg, module):
         if write(target, module.read_bytes()):
             target.chmod(0o644)
         files[module.name] = digest(target)
-        write(marker, json.dumps(dict(revision=revision, files=files, tag=state['tag']), sort_keys=True))
+        restored.pop(module.name, None)
+        write(marker, json.dumps(dict(revision=revision, files=files, restored=restored, tag=state['tag']), sort_keys=True))
 
 
 def prepare(pkg, mode='load'):

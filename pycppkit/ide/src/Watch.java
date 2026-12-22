@@ -13,6 +13,7 @@ import com.intellij.openapi.vfs.newvfs.BulkFileListener;
 import com.intellij.openapi.vfs.newvfs.events.*;
 import com.intellij.openapi.wm.StatusBar;
 import com.intellij.util.concurrency.AppExecutorUtil;
+import java.io.IOException;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -22,6 +23,34 @@ public final class Watch implements Disposable, BulkFileListener {
     private volatile boolean closed;
     private final Map<Document, ScheduledFuture<?>> pending = new ConcurrentHashMap<>();
     private final Map<Path, Job> jobs = new ConcurrentHashMap<>();
+
+    private final Map<VirtualFile,LineIndent.Style> styles = new ConcurrentHashMap<>();
+
+    LineIndent.Style style(VirtualFile file) {
+        return styles.getOrDefault(file, LineIndent.Style.DEFAULT);
+    }
+
+    // Read the nearest package/project style off the EDT. No process or disk
+    // access during typing. Existing sibling alignment remains authoritative.
+    void readStyle(VirtualFile file) {
+        styles.putIfAbsent(file,LineIndent.Style.DEFAULT);
+        AppExecutorUtil.getAppExecutorService().execute(()->{
+            var style=LineIndent.Style.DEFAULT;
+            outer: for (Path dir=file.toNioPath().getParent(); dir!=null; dir=dir.getParent()) {
+                for (String name:List.of(".clang-format","_clang-format")) {
+                    Path path=dir.resolve(name);
+                    if (!Files.isRegularFile(path)) continue;
+                    try {
+                        if (Files.size(path)<131072) style=LineIndent.Style.parse(Files.readString(path));
+                    } catch (IOException ignored) {}
+                    break outer;
+                }
+            }
+            if (!closed) styles.replace(file,style);
+        });
+    }
+
+    void forgetStyle(VirtualFile file) { styles.remove(file); }
 
     public Watch(Project p) {
         project = p;
@@ -93,6 +122,8 @@ public final class Watch implements Disposable, BulkFileListener {
                     if (dir != null && Bridge.enabled(dir)) attach(dir);
                 }
             }
+            if (e.getPath().endsWith("/.clang-format") || e.getPath().endsWith("/_clang-format"))
+                styles.keySet().forEach(this::readStyle);
             changed(e.getPath());
             if (e instanceof VFilePropertyChangeEvent r && r.isRename()) changed(r.getOldPath());
             if (e instanceof VFileMoveEvent m) changed(m.getOldPath());
@@ -109,6 +140,7 @@ public final class Watch implements Disposable, BulkFileListener {
         pending.clear();
         jobs.values().forEach(Job::cancel);
         jobs.clear();
+        styles.clear();
     }
 
     private final class Job {

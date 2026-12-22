@@ -26,9 +26,11 @@ template<class Map> struct Mapping {
     static Map read(PyObject* obj) {
         if (!PyDict_Check(obj)) type_error("expected dict");
         Map result;
+        Py_ssize_t index = 0;
         auto add = [&](PyObject* k, PyObject* v) {
-            auto key = from<typename Map::key_type>(k);
-            auto value = from<typename Map::mapped_type>(v);
+            auto key = element<typename Map::key_type>(k, "map key", index);
+            auto value = element<typename Map::mapped_type>(v, "map value", index);
+            ++index;
             auto size = result.size();
             result.emplace_hint(result.end(), std::move(key), std::move(value));
             if (result.size() == size)
@@ -83,8 +85,11 @@ template<class C, bool Set> struct Collection {
         Owned items(PySequence_Tuple(obj));
         C result;
         for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(items.p); ++i) {
-            auto value = from<typename C::value_type>(PyTuple_GET_ITEM(items.p, i));
-            if constexpr (Set) result.insert(std::move(value));
+            auto value = element<typename C::value_type>(PyTuple_GET_ITEM(items.p, i), Set ? "set" : "sequence", i);
+            if constexpr (Set) {
+                if (!result.insert(std::move(value)).second)
+                    throw std::invalid_argument("duplicate set element after conversion");
+            }
             else result.push_back(std::move(value));
         }
         return result;
@@ -116,7 +121,7 @@ template<class... A> struct Container<std::unordered_set<A...>> : Collection<std
 template<class... A> struct Container<std::tuple<A...>> {
     using Tuple = std::tuple<A...>;
     template<size_t... I> static Tuple read_items(PyObject* obj, std::index_sequence<I...>) {
-        return Tuple{from<A>(PyTuple_GET_ITEM(obj, I))...};
+        return Tuple{element<A>(PyTuple_GET_ITEM(obj, I), "tuple", I)...};
     }
     static Tuple read(PyObject* obj) {
         if (!PyTuple_Check(obj) || PyTuple_GET_SIZE(obj) != sizeof...(A))
@@ -141,7 +146,7 @@ template<class T, size_t N> struct Container<std::array<T, N>> {
         Owned items(PySequence_Tuple(obj));
         if (PyTuple_GET_SIZE(items.p) != length(N)) type_error("wrong length for std::array");
         std::array<T, N> result{};
-        for (size_t i = 0; i < N; ++i) result[i] = from<T>(PyTuple_GET_ITEM(items.p, i));
+        for (size_t i = 0; i < N; ++i) result[i] = element<T>(PyTuple_GET_ITEM(items.p, i), "array", i);
         return result;
     }
     static PyObject* write(const std::array<T, N>& data) {

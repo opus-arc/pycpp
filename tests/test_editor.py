@@ -1,4 +1,4 @@
-"""Exercise the newline decision independently of a running IDE."""
+"""Unit-level decisions and a real isolated headless PyCharm editor."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -39,3 +39,82 @@ class Check {
 ''')
             subprocess.run([javac, '-proc:none', '-d', root, source, test], check=True)
             subprocess.run([Path(javac).with_name('java'), '-cp', root, 'local.pycpp.Check'], check=True)
+
+    @unittest.skipUnless(Path('/Applications/PyCharm.app/Contents/jbr').is_dir(), 'PyCharm JBR required')
+    def test_pycharm_editor(self):
+        import os
+        import sys
+        import json
+        app = Path('/Applications/PyCharm.app/Contents')
+        product = json.loads((app/'Resources/product-info.json').read_text())
+        plugins = Path.home()/'Library/Application Support/JetBrains'/product['dataDirectoryName']/'plugins'
+        if not (plugins/'lsp4ij').is_dir():
+            self.skipTest('LSP4IJ required')
+        with tempfile.TemporaryDirectory(prefix='pycpp editor ') as directory:
+            root = Path(directory).resolve()
+            project = root/'project'
+            (root/'code').mkdir()
+            (project/'.idea').mkdir(parents=True)
+            (project/'.idea/modules.xml').write_text(
+                '<project version="4"><component name="ProjectModuleManager"><modules>'
+                '<module fileurl="file://$PROJECT_DIR$/.idea/probe.iml" filepath="$PROJECT_DIR$/.idea/probe.iml"/>'
+                '</modules></component></project>')
+            (project/'.idea/probe.iml').write_text(
+                '<module type="PYTHON_MODULE" version="4"><component name="NewModuleRootManager">'
+                '<content url="file://$MODULE_DIR$/.."/><orderEntry type="sourceFolder" forTests="false"/>'
+                '</component></module>')
+            private = root/'config/plugins'
+            shutil.copytree(plugins/'lsp4ij', private/'lsp4ij')
+            (project/'demo/src').mkdir(parents=True)
+            (project/'demo/src/probe.hpp').touch()
+            (project/'demo/src/probe.cpp').touch()
+            (project/'demo/src/typing.cpp').touch()
+            (project/'use.py').touch()
+            (project/'plain.cpp').touch()
+            (project/'demo/custom').mkdir()
+            (project/'demo/custom/short.hpp').touch()
+            (project/'demo/custom/.clang-format').write_text(
+                'BasedOnStyle: LLVM\nIndentWidth: 2\nAccessModifierOffset: -2\n')
+            (project/'demo/pycpp-bridge.hpp').write_text('#pragma once\n#include "src/probe.hpp"\n')
+            subprocess.run([os.environ.get('PYCPP_BIN','pycpp'), 'init', 'demo', '--python', sys.executable],
+                           cwd=project, env=dict(os.environ, PYCPP_PLUGINS=str(private)), check=True)
+            subprocess.run([sys.executable, Path(__file__).parent/'ide/run.py', root], check=True)
+
+    def test_cpp_contexts(self):
+        javac = shutil.which('javac')
+        if not javac:
+            self.skipTest('JDK required')
+        source = Path(__file__).resolve().parents[1]/'pycppkit/ide/src/LineIndent.java'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            test = root/'IndentCheck.java'
+            test.write_text(r'''
+package local.pycpp;
+class IndentCheck {
+    static void check(int col, String next, String... rows) {
+        String result = LineIndent.at(rows.length, i->rows[i],LineIndent.Style.DEFAULT,next,null);
+        if (col==-1 ? result!=null : result==null || !result.equals(" ".repeat(col)))
+            throw new AssertionError(String.join("\n",rows)+" -> ["+result+"]");
+    }
+    public static void main(String[] args) {
+        check(8,"x","class A {","    void run() {","        // } {","        int a[]={1, 2};");
+        check(4,"}","class A {","    void run() {","        auto s=\"}\";");
+        check(4,"x","void run() {","    char c = '{';","    /* } */","    auto a = R\"x(})x\";");
+        check(-1,"x","void run() {","    auto text = R\"tag({\n");
+        check(-1,"x","void run() {","    /* }");
+        check(-1,"x","void run() {","#define VALUE(x) { \\");
+        check(4,"x","void run() {","#define VALUE(x) { \\", "    x");
+        check(13,"d","class A {","    void run(int a,");
+        check(17,"v","class A {","    void run() {","        call_now(a,");
+        check(0,"private:","class A {","    int field;");
+        check(4,"case 2:","void run() {","    switch (n) {","    case 1:","        break;");
+        check(8,"b","void run() {","    switch (n) {","    case 1:");
+        check(8,"v","void f() {","    auto values = {","        1,");
+        check(4,"v","void f() {","    auto values = {1, 2};");
+        check(4,"e","void f() {","    if (true) {","        a();","    }");
+        check(0,"}","void f() {","    std::vector<std::pair<int,int>> x;");
+    }
+}
+''')
+            subprocess.run([javac,'-proc:none','-d',root,source,test],check=True)
+            subprocess.run([Path(javac).with_name('java'),'-cp',root,'local.pycpp.IndentCheck'],check=True)

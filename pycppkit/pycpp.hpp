@@ -1,17 +1,47 @@
 #pragma once
 // Optional interface types for object-preserving APIs. No Python SDK during stub generation.
+#include <array>
+#include <tuple>
+#include <functional>
+#include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <cstdint>
 #include <cstddef>
 #include <utility>
 
-#ifndef PYCPP_INTERFACE_ONLY
+#if !defined(PYCPP_INTERFACE_ONLY) && __has_include(<Python.h>)
 #include <Python.h>
 #endif
 
 namespace pycpp {
+// Use the standard hash whenever available. For tuple-like keys combine
+// member hashes in order, including any nested pairs, tuples or arrays.
+namespace detail {
+template<class T> std::size_t hash_value(const T& value) {
+    if constexpr (std::is_invocable_r_v<std::size_t, std::hash<T>, const T&>) {
+        return std::hash<T>{}(value);
+    } else {
+        std::size_t seed = 0;
+        auto combine = [&](const auto& item) {
+            seed ^= hash_value(item) + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+        };
+        std::apply([&](const auto&... items) { (combine(items), ...); }, value);
+        return seed;
+    }
+}
+template<class T> struct Hash {
+    std::size_t operator()(const T& value) const { return hash_value(value); }
+};
+}
+template<class K, class V> using unordered_map = std::unordered_map<K, V, detail::Hash<K>>;
+template<class K> using unordered_set = std::unordered_set<K, detail::Hash<K>>;
+template<class K, class V> using unordered_multimap = std::unordered_multimap<K, V, detail::Hash<K>>;
+template<class K> using unordered_multiset = std::unordered_multiset<K, detail::Hash<K>>;
+
 struct KeyError {};
 
-#ifdef PYCPP_INTERFACE_ONLY
+#if defined(PYCPP_INTERFACE_ONLY) || !__has_include(<Python.h>)
 class Int {
 public:
     using Handle = void*;

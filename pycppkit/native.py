@@ -4,6 +4,7 @@ import ast
 import json
 import keyword
 import math
+import re
 from pathlib import Path
 
 from clang.cindex import AccessSpecifier as Access, CursorKind as K, RefQualifierKind, TokenKind, TypeKind
@@ -12,8 +13,13 @@ INTEGERS = {'char', 'int', 'long', 'long long', 'short', 'unsigned int', 'unsign
             'unsigned long long', 'unsigned short', 'signed char', 'unsigned char'}
 SCALARS = {**dict.fromkeys(INTEGERS, 'int'), 'void': 'None', 'float': 'float',
            'double': 'float', 'long double': 'float', 'bool': 'bool', 'std::string': 'str', 'pycpp::Int': 'int'}
-OPERATORS = {'operator[]': '__getitem__', 'operator+': '__add__',
-             'operator==': '__eq__', 'operator<': '__lt__'}
+OPERATORS = {'operator()': '__call__', 'operator[]': '__getitem__', 'operator+': '__add__',
+             'operator==': '__eq__', 'operator<': '__lt__', 'operator-': '__sub__',
+             'operator*':'__mul__', 'operator/':'__truediv__', 'operator<=':'__le__',
+             'operator>=':'__ge__', 'operator>':'__gt__', 'operator!=':'__ne__'}
+ARITHMETIC = {'__add__':('add','+'), '__sub__':('subtract','-'),
+              '__mul__':('multiply','*'), '__truediv__':('true_divide','/')}
+BINARY = set(OPERATORS.values()) - {'__getitem__','__call__'}
 
 
 def reject(c, msg):
@@ -28,25 +34,69 @@ def identifier(c):
     return n
 
 
+# Keep the Python shape and key restrictions together. The same classification
+# also decides whether the optional container conversions must be emitted.
+EXTRA_SEQUENCES = {'forward_list', 'queue', 'priority_queue', 'stack', 'valarray',
+                   'multiset', 'unordered_multiset'}
+SEQUENCES = {'vector', 'list', 'deque'} | EXTRA_SEQUENCES
+MAPS = {'map', 'unordered_map'}
+MULTIMAPS = {'multimap', 'unordered_multimap'}
+SETS = {'set', 'unordered_set'}
+MUTABLE = SEQUENCES | MAPS | MULTIMAPS | SETS
+ADAPTORS = EXTRA_SEQUENCES | MULTIMAPS | {'bitset', 'variant', 'monostate', 'byte'}
+EXTENDED = (MUTABLE - {'vector'}) | {'tuple', 'array', 'optional', 'complex'}
+
+
 def value_type(t, c, *, key=False, nested=False):
     """Validate the full C++ value tree before generating a Python signature."""
     t = t.get_canonical()
     name = t.spelling.removeprefix('const ')
     if name in SCALARS and (name != 'void' or not nested):
         return name, SCALARS[name]
+    if name in VALUES and t.kind in (TypeKind.RECORD, TypeKind.ENUM):
+        if key and not VALUES[name][1]:
+            reject(c, f'{name} is not an immutable Python key. Use a tuple of its fields')
+        return name,name
     tag = name.partition('<')[0]
-    if key and tag in ('std::vector', 'std::deque', 'std::list', 'std::map', 'std::unordered_map',
-                       'std::set', 'std::unordered_set'):
+    family = tag.removeprefix('std::') if tag.startswith('std::') else ''
+    if key and family in MUTABLE:
         reject(c, f'{name} would produce an unhashable Python key')
+
+    if family in ('unordered_map', 'unordered_multimap', 'unordered_set', 'unordered_multiset'):
+        key_type = t.get_template_argument_type(0).get_canonical().spelling
+        hasher = t.get_template_argument_type(2 if family in MAPS | MULTIMAPS else 1).get_canonical().spelling
+        if (key_type.partition('<')[0] in ('std::pair','std::array','std::tuple')
+                and hasher==f'std::hash<{key_type}>'):
+            reject(c, f'no portable default hash for {key_type}. Include the package pycpp.hpp '
+                      f'and use pycpp::{family} or supply a hasher')
 
     def part(i, hashable=key):
         return value_type(t.get_template_argument_type(i), c, key=hashable, nested=True)[1]
 
-    if tag in ('std::vector', 'std::deque', 'std::list'):
+    if name == 'std::monostate':
+        return name, 'None'
+    if family == 'variant':
+        hints = tuple(part(i) for i in range(t.get_num_template_arguments()))
+        if any(t.get_template_argument_type(i).is_const_qualified() for i in range(len(hints))):
+            reject(c, 'use mutable value types inside std::variant')
+        shapes = [branch.partition('[')[0] for hint in hints for branch in alternatives(hint)]
+        if len(set(shapes)) != len(shapes):
+            reject(c, 'ambiguous std::variant alternatives share a Python type. Use distinct shapes or an explicit tag')
+        VARIANTS[name] = hints
+        return name, ' | '.join(hints)
+    if family == 'valarray' and t.get_template_argument_type(0).get_canonical().spelling not in (
+            INTEGERS | {'float', 'double', 'long double', 'bool', 'std::complex<float>',
+                        'std::complex<double>', 'std::complex<long double>'}):
+        reject(c, 'use a numeric std::valarray or a std::vector')
+    if family in SEQUENCES:
         return name, f'list[{part(0)}]'
-    if tag in ('std::map', 'std::unordered_map'):
+    if family in MULTIMAPS:
+        return name, f'list[tuple[{part(0)}, {part(1)}]]'
+    if family == 'bitset' or name == 'std::byte':
+        return name, 'int'
+    if family in MAPS:
         return name, f'dict[{part(0, True)}, {part(1)}]'
-    if tag in ('std::set', 'std::unordered_set'):
+    if family in SETS:
         return name, f'set[{part(0, True)}]'
     if tag in ('std::pair', 'std::tuple'):
         parts = ', '.join(part(i) for i in range(t.get_num_template_arguments()))
@@ -54,7 +104,10 @@ def value_type(t, c, *, key=False, nested=False):
     if tag == 'std::array':
         return name, f'tuple[{part(0)}, ...]'
     if tag == 'std::optional':
-        return name, f'{part(0)} | None'
+        hint = part(0)
+        if 'None' in alternatives(hint):
+            reject(c, 'nested optional would collapse two distinct null values')
+        return name, f'{hint} | None'
     if tag == 'std::complex' and part(0) == 'float':
         return name, 'complex'
     reject(c, f'unsupported type {t.spelling!r}')
@@ -221,6 +274,255 @@ def result_lookup(m, lookups, members):
     return ref
 
 
+# The generator runs once per translation unit. Discover value names from that
+# unit. Never use module attributes for native layout checks at call time.
+VALUES = {}
+VARIANTS = {}
+
+
+def discover_values(declarations, refs):
+    VALUES.clear()
+    VARIANTS.clear()
+    for c in declarations:
+        enum = c.kind == K.ENUM_DECL and c.is_scoped_enum()
+        if c.kind != K.STRUCT_DECL and not enum:
+            continue
+        if not c.is_definition():
+            continue
+        if not enum and any(m.kind == K.FIELD_DECL and (m.access_specifier != Access.PUBLIC
+                or m.type.get_canonical().kind in (TypeKind.POINTER, TypeKind.LVALUEREFERENCE,
+                                                  TypeKind.RVALUEREFERENCE)) for m in c.get_children()):
+            continue
+        VALUES[c.spelling] = (len(refs), enum)
+        refs.append(c.spelling)
+
+
+def value_support():
+    code = ['namespace pycpp_detail {']
+    for name, (slot, enum) in VALUES.items():
+        base = 'EnumValue' if enum else 'RecordValue'
+        code.append(f'template<> struct Container<::{name}> : {base}<::{name}, {slot}> {{}};')
+    return '\n'.join(code) + '\n}\n'
+
+
+def enumeration(c):
+    name = identifier(c)
+    if name not in VALUES:
+        reject(c, 'use a complete scoped enum class')
+    slot = VALUES[name][0]
+    stub = [f'class {name}(_Enum):']
+    fn = f'pycpp_enum_{name}'
+    code = [f'static int {fn}(PyObject* m) {{', '    using namespace pycpp_detail;',
+            '    Owned values(PyDict_New());']
+    for item in c.get_children():
+        if item.kind != K.ENUM_CONSTANT_DECL:
+            continue
+        key = identifier(item)
+        stub.append(f'    {key} = {item.enum_value}')
+        code.append(f'    {{ Owned v(to(static_cast<std::underlying_type_t<::{name}>>(::{name}::{key})));'
+                    f' if (PyDict_SetItemString(values.p, "{key}", v.p) < 0) return -1; }}')
+    if len(stub)==1:
+        stub.append('    ...')
+    code.append(f'    return publish_enum(m, "{name}", {slot}, values.p);\n}}')
+    return '\n'.join(stub)+'\n', '\n'.join(code)+'\n', [fn+'(m)'], []
+
+
+def scope(state):
+    return f'detail::ValueScope value_scope({state}); ' if VALUES else ''
+
+
+def alternatives(hint):
+    """Split a union without splitting unions inside containers."""
+    start = depth = 0
+    for i, ch in enumerate(hint):
+        if ch == '[':
+            depth += 1
+        elif ch == ']':
+            depth -= 1
+        elif ch == '|' and not depth:
+            yield hint[start:i].strip()
+            start = i + 1
+    yield hint[start:].strip()
+
+
+def matches_hint(hint, item):
+    branches = list(alternatives(hint))
+    if len(branches) > 1:
+        return '(' + ' || '.join(matches_hint(b, item) for b in branches) + ')'
+    if hint == 'None':
+        return f'({item} == Py_None)'
+    base = hint.split('[')[0]
+    check = {'int':'PyLong_Check', 'str':'PyUnicode_Check', 'float':'PyFloat_Check',
+             'bool':'PyBool_Check', 'list':'PyList_Check', '_List':'PyList_Check',
+             'dict':'PyDict_Check', 'tuple':'PyTuple_Check', 'set':'PyAnySet_Check',
+             'complex':'PyComplex_Check'}.get(base)
+    if base in VALUES:
+        return f'(reinterpret_cast<PyObject*>(Py_TYPE({item})) == detail::ValueScope::type({VALUES[base][0]}))'
+    if check:
+        return f'({check}({item})' + (f' && !PyBool_Check({item})' if hint == 'int' else '') + ')'
+    return 'true'
+
+
+def variant_support():
+    # Inner variants were visited first. Select by shape without trying coercions
+    # or consuming an iterable multiple times.
+    code = ['namespace pycpp_detail {']
+    for name, hints in VARIANTS.items():
+        code.extend([f'template<> struct Container<{name}> {{', f'    using V = {name};',
+                     '    static V read(PyObject* obj) {',
+                     '        namespace detail = ::pycpp_detail;'])
+        for i, hint in enumerate(hints):
+            code.append(f'        if ({matches_hint(hint, "obj")}) return V(std::in_place_index<{i}>, '
+                        f'from<std::variant_alternative_t<{i}, V>>(obj));')
+        code.extend(['        type_error("no matching std::variant alternative");', '    }',
+                     '    static PyObject* write(const V& v) {',
+                     '        return std::visit([](const auto& x) { return to(x); }, v);',
+                     '    }', '};'])
+    return '\n'.join(code) + '\n}\n'
+
+
+def signature(name, m, receiver):
+    tokens = list(receiver)
+    tokens.extend(arg + ('=' + d[1] if d else '') for (arg, _, _), d in zip(m.args, m.defaults))
+    return json.dumps(name + '(' + ', '.join(tokens) + ')\n--\n\n')
+
+
+def invocation(m, items, owner, constructor):
+    params, prefix = [], []
+    borrowed = any(isinstance(kind, Lookup) for _, kind, _ in m.args)
+    for i, ((_, kind, _), d, item) in enumerate(zip(m.args, m.defaults, items)):
+        if isinstance(kind, Lookup):
+            params.append(f'{kind.cpp}::resolve(self, {item})')
+            continue
+        value = argument(kind, item)
+        if d:
+            value = f'({item} ? {value} : static_cast<{kind}>({d[0]}))'
+        if borrowed:
+            prefix.append(f'auto v{i} = {value};')
+            value = f'std::move(v{i})'
+        params.append(value)
+    if constructor:
+        if m.aggregate:
+            params = [f'::{owner}{{{", ".join(params)}}}']
+        return 'return B::make(type' + ''.join(', '+v for v in params) + ');'
+    if isinstance(m.result, Lookup) and m.name == m.result.name:
+        return f'return {m.result.cpp}::make(self, {items[0]});'
+    target = '::' if not owner else f'::{owner}::' if m.static else 'B::get(self).'
+    expr = f'{target}{m.source.spelling}({", ".join(params)})'
+    if isinstance(m.result, Lookup):
+        body = f'return {m.result.cpp}::from_pointer(self, {expr});'
+    elif isinstance(m.result, Member):
+        body = f'return detail::member_{m.result.index}(self, {expr});'
+    else:
+        body = expr+'; Py_RETURN_NONE;' if m.result == 'void' else output(m.source.result_type, expr)
+    return ' '.join([*prefix, body])
+
+
+def dispatch(group, owner=None, constructor=False, call_slot=False):
+    """Select once by argument names, arity and Python shape. Never trial-convert."""
+    first = group[0]
+    label = owner if constructor else first.name
+    if constructor or call_slot:
+        start = ['Py_ssize_t n = PyTuple_GET_SIZE(tuple);',
+                 'PyObject* const* args = n ? &PyTuple_GET_ITEM(tuple, 0) : nullptr;']
+        state = 'PyType_GetModuleState(type)' if constructor else 'PyType_GetModuleState(Py_TYPE(self))'
+    else:
+        start = []
+        state = ('PyModule_GetState(self)' if not owner else
+                 'PyType_GetModuleState(reinterpret_cast<PyTypeObject*>(self))' if first.static else
+                 'PyType_GetModuleState(Py_TYPE(self))')
+    kw_dict = 'kw_dict' if constructor else str(call_slot).lower()
+    if constructor:
+        start = []
+    if VALUES:
+        start.append(scope(state))
+    if len(group) == 1:
+        count = len(first.args)
+        keys = ', '.join(json.dumps(a[0]) for a in first.args) or 'nullptr'
+        required = sum(d is None for d in first.defaults)
+        call = invocation(first, [f'ordered[{i}]' for i in range(count)], owner, constructor)
+        if not count:
+            if constructor or call_slot:
+                start.append(f'if (n || (kw && ({kw_dict} ? PyDict_Size(kw) : PyTuple_GET_SIZE(kw)))) detail::type_error("{label} expects no arguments");')
+            start.append(call)
+        else:
+            start.append(f'''PyObject* values[{count}];
+        PyObject* const* ordered = args;
+        if (__builtin_expect(kw || n != {count}, 0)) {{
+            static constexpr const char* keys[] = {{{keys}}};
+            if (!detail::bind(args, n, kw, {kw_dict}, keys, {count}, {required}, values))
+                detail::type_error("{label}() missing, duplicate or unexpected arguments");
+            ordered = values;
+        }}
+        {call}''')
+        return '\n        '.join(start)
+    # Disjoint arities need no keyword lookup or shape dispatch in the
+    # positional case. Never consume an iterable before selecting the callee.
+    counts = [len(m.args) for m in group]
+    if len(set(counts)) == len(group) and not any(any(m.defaults) for m in group):
+        start.append('if (!kw) switch (n) {')
+        for m in group:
+            items = [f'args[{i}]' for i in range(len(m.args))]
+            start.append(f'case {len(items)}: {{ {invocation(m,items,owner,constructor)} }}')
+        start.append('}')
+    start.append('int chosen = -1;')
+    cases = []
+    for i, m in enumerate(group):
+        count = len(m.args)
+        required = sum(d is None for d in m.defaults)
+        items = [f'a{i}[{j}]' for j in range(count)]
+        keys = ', '.join(json.dumps(a[0]) for a in m.args) or 'nullptr'
+        guard = ' && '.join(f'(!{item} || {matches_hint(hint,item)})'
+                           for item, (_, _, hint) in zip(items, m.args)) or 'true'
+        start.append(f'''PyObject* a{i}[{max(1,count)}];
+        static constexpr const char* keys{i}[] = {{{keys}}};
+        if (detail::bind(args,n,kw,{kw_dict},keys{i},{count},{required},a{i})) {{
+            ++matches; only = {i};
+            if ({guard}) chosen = chosen == -1 ? {i} : -2;
+        }}''')
+        cases.append(f'case {i}: {{ {invocation(m,items,owner,constructor)} }}')
+    start.insert(0, 'int matches = 0, only = -1;')
+    start.extend(['switch (matches == 1 ? only : chosen) {', *cases,
+                  f'default: detail::type_error("{label}() ambiguous or no matching overload");', '}'])
+    return '\n        '.join(start)
+
+
+def wrapper(owner, group):
+    first = group[0]
+    n = first.name
+    fn = ('call_' if owner else 'pycpp_free_') + n
+    flag = 'METH_FASTCALL | METH_KEYWORDS'
+    params = 'PyObject* const* args, Py_ssize_t n, PyObject* kw'
+    receiver = ['$module','/'] if not owner else ['$self','/']
+    if first.static:
+        flag += ' | METH_CLASS' if VALUES else ' | METH_STATIC'
+        receiver = ['$type','/'] if VALUES else []
+    if len(group)==1 and first.handle_call():
+        # pycpp::Int is the explicit object-preserving ABI. Retain its
+        # one-handle calling convention on CPython's specialized hot path.
+        doc = signature(n, first, ['$self'])
+        doc = doc.replace(')\\n', ', /)\\n')
+        call = invocation(first, ['arg'], owner, False)
+        code = f'''static PyObject* {fn}(PyObject* self, PyObject* arg) {{
+    try {{ {scope('PyType_GetModuleState(Py_TYPE(self))')}{call} }}
+    catch (...) {{ return detail::translate(arg); }}
+}}'''
+        return code, f'{{"{n}", reinterpret_cast<PyCFunction>({fn}), METH_O, {doc}}}'
+    key = 'n ? args[0] : nullptr'
+    if len(group)==1 and not first.args:
+        flag = flag.replace('METH_FASTCALL | METH_KEYWORDS','METH_NOARGS')
+        params = 'PyObject*'
+        key = ''
+    doc = signature(n,first,receiver) if len(group)==1 else 'nullptr'
+    code = f'''static PyObject* {fn}(PyObject* self, {params}) {{
+    namespace detail = ::pycpp_detail;
+    try {{
+        {dispatch(group,owner)}
+    }} catch (...) {{ return detail::translate({key}); }}
+}}'''
+    return code, f'{{"{n}", reinterpret_cast<PyCFunction>({fn}), {flag}, {doc}}}'
+
+
 @dataclass
 class Method:
     source: object
@@ -228,104 +530,77 @@ class Method:
     args: list
     result: str | Lookup | Member
     hint: str
+    static: bool = False
+    aggregate: bool = False
 
-    def stub(self, name=None):
-        params = ''.join(f', {n}: {hint}' for n, _, hint in self.args)
-        return f'    def {name or self.name}(self{params}, /) -> {self.hint}: ...'
+    @property
+    def defaults(self):
+        if self.aggregate or self.source.kind not in (K.CONSTRUCTOR, K.FUNCTION_DECL, K.CXX_METHOD):
+            return [None]*len(self.args)
+        return [literal(p) for p in self.source.get_arguments()]
+
+    def handle_call(self):
+        return (self.source.kind==K.CXX_METHOD and not self.static and len(self.args)==1
+                and self.args[0][1]=='pycpp::Int' and not any(self.defaults))
+
+    def stub(self, name=None, free=False):
+        receiver = [] if free or self.static else ['self']
+        params = [n+': '+hint + (' = '+default[1] if default else '')
+                  for (n, _, hint), default in zip(self.args, self.defaults)]
+        special = self.handle_call() or ((name or self.name).startswith('__') and (name or self.name) not in ('__init__','__call__'))
+        args = (receiver + params + ['/'] if special else receiver + (['/'] if receiver else []) + params)
+        return ('' if free else '    ') + f'def {name or self.name}({", ".join(args)}) -> {self.hint}: ...'
 
     def unpack(self, items):
-        # Avoid an out-of-line forwarding call on scalar indices in Apple Clang.
         return ', '.join(argument(kind, item) for (_, kind, _), item in zip(self.args, items))
-
-    def wrapper(self):
-        count = len(self.args)
-        flag = ('METH_NOARGS', 'METH_O', 'METH_FASTCALL')[min(count, 2)]
-        check = ''
-        sig = 'PyObject* arg'
-        items = ['arg'] if count else []
-        if count > 1:
-            sig = 'PyObject* const* args, Py_ssize_t n'
-            check = f'if (n != {count}) detail::type_error("{self.name} expects {count} arguments");'
-            items = [f'args[{i}]' for i in range(count)]
-        if isinstance(self.result, Lookup) and self.name == self.result.name:
-            body = f'return {self.result.cpp}::make(self, arg);'
-        else:
-            if any(isinstance(kind, Lookup) for _, kind, _ in self.args):
-                # Finish every potentially re-entrant Python conversion before
-                # looking up a pointer. __index__ could remove the target.
-                args = []
-                for i, ((_, kind, _), item) in enumerate(zip(self.args, items)):
-                    if isinstance(kind, Lookup):
-                        args.append(f'{kind.cpp}::resolve(self, {item})')
-                    else:
-                        check += f' auto v{i} = {argument(kind, item)};'
-                        args.append(f'std::move(v{i})')
-                params = ', '.join(args)
-            else:
-                params = self.unpack(items)
-            expr = f'B::get(self).{self.source.spelling}({params})'
-            if isinstance(self.result, Lookup):
-                body = f'return {self.result.cpp}::from_pointer(self, {expr});'
-            elif isinstance(self.result, Member):
-                body = f'return detail::member_{self.result.index}(self, {expr});'
-            else:
-                body = expr + '; Py_RETURN_NONE;' if self.result == 'void' else output(self.source.result_type, expr)
-        key = '(n ? args[0] : nullptr)' if count > 1 else ('arg' if count else '')
-        fn = f'call_{self.name}'
-        code = f"""static PyObject* {fn}(PyObject* self, {sig}) {{
-    try {{ {check} {body} }}
-    catch (...) {{ return detail::translate({key}); }}
-}}"""
-        entry = f'{{"{self.name}", reinterpret_cast<PyCFunction>({fn}), {flag}, nullptr}}'
-        return code, entry
 
 
 def describe(c, offset, members):
     name = identifier(c)
     if not c.is_definition():
         reject(c, 'expected a complete class')
-    methods = {}
-    ctors = {}
+    methods, ctors, fields = {}, [], []
     lookups = lookup_types(c, offset)
     iterators = {}
     declared_ctor = False
+    aggregate = c.kind == K.STRUCT_DECL
     for m in c.get_children():
         if m.kind == K.CXX_BASE_SPECIFIER:
             reject(m, 'inheritance is unsupported')
         if m.kind == K.CONSTRUCTOR:
             declared_ctor = True
+        if m.kind == K.FIELD_DECL and m.access_specifier != Access.PUBLIC:
+            aggregate = False
         if m.kind == K.DESTRUCTOR and (m.access_specifier != Access.PUBLIC or m.is_deleted_method()):
             reject(m, 'destructor must be public and usable')
         if m.kind in (K.CXX_ACCESS_SPEC_DECL, K.TYPE_ALIAS_DECL, K.TYPEDEF_DECL) or m.access_specifier != Access.PUBLIC:
             continue
         if m.kind == K.DESTRUCTOR:
             continue
-        if m.kind == K.FIELD_DECL:
-            reject(m, f'cannot export public data member {name}::{m.spelling} to Python. '
-                      'Use private storage with public methods, or move the helper type to a '
-                      'separate header included only by the public header')
+        if m.kind in (K.FIELD_DECL,K.VAR_DECL):
+            field = identifier(m)
+            t = m.type.get_canonical()
+            if t.kind in (TypeKind.POINTER,TypeKind.LVALUEREFERENCE,TypeKind.RVALUEREFERENCE) or t.is_volatile_qualified():
+                reject(m, f'cannot expose public data member {name}::{field} with borrowed or volatile storage. '
+                          'Use private storage or a separate header')
+            fields.append((m,field,*convert(m.type,m)))
+            continue
         if m.kind not in (K.CXX_METHOD, K.CONSTRUCTOR):
-            reject(m, 'expected an ordinary public method')
+            reject(m, 'expected an ordinary public method or value field')
         if (m.is_deleted_method() or m.type.is_function_variadic() or
-                (m.kind == K.CXX_METHOD and (m.is_static_method() or m.is_virtual_method()))):
-            reject(m, 'expected a concrete non-variadic instance method')
+                (m.kind == K.CXX_METHOD and m.is_virtual_method())):
+            reject(m, 'expected a concrete non-variadic method')
         if m.type.get_ref_qualifier() == RefQualifierKind.RVALUE:
             reject(m, 'a Python instance cannot call an rvalue-only method')
-        if m.spelling in ('begin', 'end'):
+        static = m.kind == K.CXX_METHOD and m.is_static_method()
+        if m.spelling in ('begin', 'end') and not static:
             if list(m.get_arguments()) or m.spelling in iterators:
                 reject(m, 'expected a single pair of zero-argument begin/end methods')
             iterators[m.spelling] = m
             continue
-        if m.kind == K.CONSTRUCTOR:
-            n = '__init__'
-        else:
-            n = OPERATORS.get(m.spelling) or identifier(m)
-        if n in methods:
-            reject(m, 'overloads are unsupported')
+        n = '__init__' if m.kind == K.CONSTRUCTOR else OPERATORS.get(m.spelling) or identifier(m)
         args = []
         for p in m.get_arguments():
-            if any(t.spelling == '=' for t in p.get_tokens()):
-                reject(p, 'class arguments cannot have defaults')
             arg = identifier(p)
             if arg == 'self':
                 reject(p, 'self is reserved')
@@ -337,61 +612,85 @@ def describe(c, offset, members):
                            f'{decl.spelling}* lookup(int key) on {name}')
                 ref = lookups[decl.get_usr()]
                 args.append((arg, ref, ref.alias))
-            elif n in ('__eq__', '__lt__', '__add__') and p.type.spelling in (name, 'const '+name+' &'):
+            elif n in BINARY and p.type.spelling in (name, 'const '+name+' &'):
                 args.append((arg, name, 'object' if n == '__eq__' else repr(name)))
             else:
                 args.append((arg, *convert(p.type, p)))
         ref = result_lookup(m, lookups, members)
         if ref or any(isinstance(t, Lookup) for _, t, _ in args):
-            if n.startswith('_') or n in ('set', 'erase', 'size', 'str', 'repr', 'keys', 'values'):
+            if static or n.startswith('_') or n in ('set','erase','size','str','repr','keys','values'):
                 reject(m, 'references are only supported on ordinary instance methods')
         if n == '__init__':
-            count = len(args)
-            if count in ctors:
-                reject(m, f'constructor overloads must have different argument counts '
-                       f'({count} already declared on line {ctors[count].source.location.line})')
-            ctors[count] = Method(m, n, args, 'void', 'None')
+            ctors.append(Method(m, n, args, 'void', 'None'))
             continue
         if ref:
             result, hint = ref, ref.alias
         else:
-            result, hint = ((name, repr(name)) if n == '__add__' and m.result_type.spelling == name
+            result, hint = ((name, repr(name)) if n in ARITHMETIC and m.result_type.spelling == name
                             else convert(m.result_type, m))
-        methods[n] = Method(m, n, args, result, hint)
+        method = Method(m, n, args, result, hint, static)
+        if n in methods and (n.startswith('_') or methods[n][0].static != static or ref or
+                              isinstance(methods[n][0].result,(Member,Lookup))):
+            reject(m,'cannot overload a protocol, borrowed result or mixed static/instance method')
+        methods.setdefault(n, []).append(method)
     if declared_ctor and not ctors:
         reject(c, 'no accessible constructor. Put the constructor under public:')
     if iterators and (len(iterators) != 2 or
                       iterators['begin'].result_type != iterators['end'].result_type):
         reject(c, 'begin and end must return the same iterator type')
     if not ctors:
-        ctors[0] = Method(c, '__init__', [], 'void', 'None')
-    return name, ctors, methods, iterators, lookups
+        ctors.append(Method(c, '__init__', [], 'void', 'None'))
+        args = [(n,t,h) for m,n,t,h in fields if m.kind==K.FIELD_DECL]
+        if aggregate and args:
+            ctors.append(Method(c, '__init__', args, 'void', 'None', aggregate=True))
+    return name, ctors, methods, iterators, lookups, fields
 
 
-def constructor_body(name, ctors):
-    def make(count):
-        args = ctors[count].unpack([f'args[{i}]' for i in range(count)])
-        return f"return B::make(type{', ' if args else ''}{args});"
-
-    if len(ctors) == 1:
-        count = next(iter(ctors))
-        return f"""if (argc != {count} || keywords)
-            detail::type_error("{name} expects {count} positional arguments");
-        {make(count)}"""
-    # Choose the signature before conversion. An iterable may be single-use.
-    counts = sorted(ctors)
-    cases = '\n'.join(f'        case {n}: {make(n)}' for n in counts)
-    allowed = ', '.join(map(str, counts[:-1])) + ' or ' + str(counts[-1])
-    return f"""if (keywords)
-            detail::type_error("{name} accepts positional arguments only");
-        switch (argc) {{
-{cases}
-        default: detail::type_error("{name} expects {allowed} positional arguments");
-        }}"""
+def properties(name, fields, methods, ns, code, stub, slots, table, installs):
+    descriptions = []
+    for m, field, kind, hint in fields:
+        static = m.kind == K.VAR_DECL
+        writable = not m.type.get_canonical().is_const_qualified()
+        getter, setter = 'read_'+field, 'write_'+field
+        target = f'::{name}::{field}' if static else f'B::get(self).{field}'
+        state = 'PyType_GetModuleState(reinterpret_cast<PyTypeObject*>(self))' if static else 'PyType_GetModuleState(Py_TYPE(self))'
+        code.append(f'''static PyObject* {getter}(PyObject* self, void*) {{
+    try {{ {scope(state)}return detail::snapshot({target}); }}
+    catch (...) {{ return detail::translate(); }}
+}}''')
+        if static:
+            stub.append(f'    {field}: _ClassVar[{hint}]')
+            installs.append(f'pycpp_detail::StaticField::publish(m,"{name}","{field}",{ns}::{getter})')
+            if writable:
+                if 'set_'+field in methods:
+                    reject(m,'static setter name conflicts with a public method')
+                stub += ['    @staticmethod',f'    def set_{field}(value: {hint}, /) -> None: ...']
+                code.append(f'''static PyObject* {setter}(PyObject* self, PyObject* value) {{
+    try {{ {scope(state)}{target} = {argument(kind,"value")}; Py_RETURN_NONE; }}
+    catch (...) {{ return detail::translate(); }}
+}}''')
+                table.append(f'{{"set_{field}", reinterpret_cast<PyCFunction>({setter}), METH_CLASS | METH_O, nullptr}}')
+            continue
+        if writable:
+            stub.append(f'    {field}: {hint}')
+            code.append(f'''static int {setter}(PyObject* self, PyObject* value, void*) {{
+    try {{
+        if (!value) detail::type_error("cannot delete {name}.{field}");
+        {scope(state)}{target} = {argument(kind,"value")};
+        return 0;
+    }} catch (...) {{ detail::translate(); return -1; }}
+}}''')
+        else:
+            stub += ['    @property',f'    def {field}(self) -> {hint}: ...']
+        descriptions.append(f'{{"{field}", {getter}, {setter if writable else "nullptr"}, nullptr, nullptr}}')
+    if descriptions:
+        descriptions.append('{nullptr,nullptr,nullptr,nullptr,nullptr}')
+        code.append('static PyGetSetDef attributes[] = {\n    '+',\n    '.join(descriptions)+'\n};')
+        slots['Py_tp_getset']='attributes'
 
 
 def render(c, names, refs, members):
-    name, ctors, methods, iterators, lookups = describe(c, len(refs), members)
+    name, ctors, groups, iterators, lookups, fields = describe(c, len(refs), members)
     ns = 'pycpp_bind_' + name
     stub, installs = [], []
     for ref in lookups.values():
@@ -402,41 +701,61 @@ def render(c, names, refs, members):
         stub.extend([f'class {ref.alias}:', '    @property', '    def key(self) -> int: ...', ''])
         installs.append(f'{ns}::{ref.cpp}::publish(m, "{ref.alias}")')
     stub.append(f'class {name}:')
-    for count in sorted(ctors):
-        if len(ctors) > 1:
+    for method in ctors:
+        if len(ctors)>1:
             stub.append('    @_overload')
-        stub.append(ctors[count].stub())
+        stub.append(method.stub())
     code = [f"""namespace {ns} {{
 namespace detail = ::pycpp_detail;
 using B = detail::Box<::{name}>;
-static PyObject* construct(PyTypeObject* type, PyObject* const* args, Py_ssize_t argc, bool keywords) {{
+static PyObject* construct(PyTypeObject* type, PyObject* const* args, Py_ssize_t n, PyObject* kw, bool kw_dict) {{
     try {{
-        {constructor_body(name, ctors)}
+        {dispatch(ctors, name, True)}
     }} catch (...) {{ return detail::translate(); }}
 }}
-static PyObject* create(PyTypeObject* type, PyObject* args, PyObject* kw) {{
-    return construct(type, PySequence_Fast_ITEMS(args), PyTuple_GET_SIZE(args), kw && PyDict_Size(kw));
+static PyObject* create(PyTypeObject* type, PyObject* tuple, PyObject* kw) {{
+    return construct(type, PySequence_Fast_ITEMS(tuple), PyTuple_GET_SIZE(tuple), kw, true);
 }}"""]
     table = []
     slots = {'Py_tp_new':'create', 'Py_tp_dealloc':'B::drop', 'Py_tp_methods':'methods'}
-    special = {'__add__', '__eq__', '__lt__'}
-    for n, method in methods.items():
-        stub.append(method.stub())
-        if n in special:
-            exp = name if n == '__add__' else 'bool'
+    if len(ctors)==1:
+        code.append('static char doc[] = '+signature(name,ctors[0],[])+';')
+        slots['Py_tp_doc']='doc'
+    field_installs = []
+    properties(name, fields, groups, ns, code, stub, slots, table, field_installs)
+    methods = {key: group[0] for key, group in groups.items() if len(group)==1 and not group[0].static}
+    for n, group in groups.items():
+        method = group[0]
+        for item in group:
+            if len(group)>1:
+                stub.append('    @_overload')
+            if item.static:
+                stub.append('    @staticmethod')
+            stub.append(item.stub())
+        if n in BINARY:
+            exp = name if n in ARITHMETIC else 'bool'
             if method.result != exp or [t for _, t, _ in method.args] != [name]:
                 reject(method.source, 'operator requires a matching class operand and result')
             continue
-        fn, entry = method.wrapper()
-        code.append(fn)
+        if n == '__call__':
+            slots['Py_tp_call']='invoke'
+            code.append(f'''static PyObject* invoke(PyObject* self, PyObject* tuple, PyObject* kw) {{
+    try {{ {dispatch(group,name,call_slot=True)} }}
+    catch (...) {{ return detail::translate(); }}
+}}''')
+            continue
         if n != '__getitem__':
+            fn, entry = wrapper(name,group)
+            code.append(fn)
             table.append(entry)
-        if n in ('str', 'repr'):
+        if n not in methods:
+            continue
+        if n in ('str','repr'):
             if method.args or method.hint != 'str':
                 reject(method.source, f'{n}() must return std::string')
             slots['Py_tp_'+n] = 'slot_'+n
             stub.append(method.stub(f'__{n}__'))
-            code.append(f'static PyObject* slot_{n}(PyObject* o) {{ return call_{n}(o, nullptr); }}')
+            code.append(f'static PyObject* slot_{n}(PyObject* o) {{ return call_{n}(o,nullptr); }}')
         if n == 'size':
             if method.args or method.result not in INTEGERS:
                 reject(method.source, 'size() must return a native integer')
@@ -449,7 +768,12 @@ static PyObject* create(PyTypeObject* type, PyObject* args, PyObject* kw) {{
 
     get = methods.get('__getitem__') or methods.get('get')
     if get and len(get.args) == 1 and get.result != 'void':
-        slots['Py_mp_subscript'] = 'call_'+get.name
+        slots['Py_mp_subscript'] = 'subscript'
+        state = scope('PyType_GetModuleState(Py_TYPE(self))')
+        code.append(f'''static PyObject* subscript(PyObject* self, PyObject* key) {{
+    try {{ {state}{invocation(get,["key"],name,False)} }}
+    catch (...) {{ return detail::translate(key); }}
+}}''')
         if get.name == 'get':
             stub.append(get.stub('__getitem__'))
         write = methods.get('set')
@@ -472,27 +796,32 @@ static PyObject* create(PyTypeObject* type, PyObject* args, PyObject* kw) {{
                 delete = f'B::get(self).erase({erase.unpack(["key"])});'
             code.append(f"""static int assign(PyObject* self, PyObject* key, PyObject* value) {{
     try {{
-        if (value) {{ {store} }} else {{ {delete} }}
+        {state}if (value) {{ {store} }} else {{ {delete} }}
         return 0;
     }} catch (...) {{ detail::translate(key); return -1; }}
 }}""")
     elif '__getitem__' in methods:
         reject(get.source, 'operator[] needs a single argument and a return value')
 
-    if '__add__' in methods:
-        slots['Py_nb_add'] = 'add'
-        code.append("""static PyObject* add(PyObject* a, PyObject* b) {
+    for op, (slot,symbol) in ARITHMETIC.items():
+        if op not in methods:
+            continue
+        slots['Py_nb_'+slot] = slot
+        code.append(f"""static PyObject* {slot}(PyObject* a, PyObject* b) {{
     if (Py_TYPE(a) != Py_TYPE(b)) Py_RETURN_NOTIMPLEMENTED;
-    try { return B::make(Py_TYPE(a), B::get(a) + B::get(b)); }
-    catch (...) { return detail::translate(); }
-}""")
-    if '__eq__' in methods or '__lt__' in methods:
+    try {{ return B::make(Py_TYPE(a), B::get(a) {symbol} B::get(b)); }}
+    catch (...) {{ return detail::translate(); }}
+}}""")
+    if (BINARY - ARITHMETIC.keys()).intersection(methods):
         slots['Py_tp_richcompare'] = 'compare'
         code.append("""static PyObject* compare(PyObject* a, PyObject* b, int op) {
     if (Py_TYPE(a) != Py_TYPE(b)) Py_RETURN_NOTIMPLEMENTED;
     try {
         auto& x = B::get(a);
         auto& y = B::get(b);""")
+        for key, symbol in (('ne','!='),('le','<='),('ge','>='),('gt','>')):
+            if f'__{key}__' in methods:
+                code.append(f'        if (op == Py_{key.upper()}) return detail::to(x {symbol} y);')
         if '__eq__' in methods:
             slots['Py_tp_hash'] = 'PyObject_HashNotImplemented'
             code.append('        if (op == Py_EQ || op == Py_NE) return detail::to((x == y) == (op == Py_EQ));')
@@ -505,13 +834,13 @@ static PyObject* create(PyTypeObject* type, PyObject* args, PyObject* kw) {{
         stub.append('    def __iter__(self, /) -> _Iterator[_Any]: ...')
         code.append("""static PyObject* iterate(PyObject* self) {
     try {
-        auto& data = B::get(self);
+        SCOPEauto& data = B::get(self);
         auto first = data.begin();
         using V = typename std::iterator_traits<decltype(first)>::value_type;
         return detail::iterator(detail::to(std::vector<V>(first, data.end())));
     } catch (...) { return detail::translate(); }
-}""")
-    elif values and not values.args and values.result.startswith('std::vector<'):
+}""".replace('SCOPE',scope('PyType_GetModuleState(Py_TYPE(self))')))
+    elif values and not values.args and isinstance(values.result,str) and values.hint.startswith('list['):
         slots['Py_tp_iter'] = 'iterate'
         stub.append(f"    def __iter__(self, /) -> _Iterator[{values.hint[5:-1]}]: ...")
         code.append(f"""static PyObject* iterate(PyObject* self) {{
@@ -523,11 +852,15 @@ static PyObject* create(PyTypeObject* type, PyObject* args, PyObject* kw) {{
     entries.append('{0, nullptr}')
     code.append('static PyType_Slot slots[] = {\n    ' + ',\n    '.join(entries) + '\n};')
     code.append(f'}} // namespace {ns}')
-    attach = lookups or any(isinstance(m.result, Member) for m in methods.values())
+    attach = VALUES or lookups or any(view.owner == name for view in members.values())
     publish = 'publish<true>' if attach else 'publish'
     installs.append(f'{ns}::B::{publish}(m, "{name}", {ns}::slots, {ns}::B::fast_new<{ns}::construct>)')
-    types = [kind for method in (*ctors.values(), *methods.values())
+    if name in VALUES:
+        installs.append(f'pycpp_detail::remember_type(m,"{name}",{VALUES[name][0]})')
+    installs.extend(field_installs)
+    types = [kind for method in (*ctors, *(m for group in groups.values() for m in group))
              for kind in (method.result, *(arg[1] for arg in method.args)) if isinstance(kind, str)]
+    types.extend(t for _,_,t,_ in fields)
     return '\n'.join(stub)+'\n', '\n'.join(code)+'\n', installs, types
 
 
@@ -538,6 +871,8 @@ def literal(p):
         return None
     parts = tokens[tokens.index('=')+1:]
     spelling = ''.join(parts)
+    if spelling == 'std::nullopt':
+        return spelling, 'None'
     if spelling in ('true', 'false'):
         return spelling, spelling.title()
     if len(parts) == 1 and spelling.startswith('"'):
@@ -569,63 +904,20 @@ def free_type(t, c):
     return kind, hint
 
 
-def function(c):
-    """Build both the signature and a vectorcall wrapper from one public cursor."""
-    name = identifier(c)
-    params = list(c.get_arguments())
-    count = len(params)
-    names, hints, signature, values = [], [], [], []
-    required = count
-    types = []
-    for i, p in enumerate(params):
-        key = p.spelling
-        if not key.isascii() or not key.isidentifier() or keyword.iskeyword(key):
-            reject(p, 'expected a Python argument name')
-        kind, hint = free_type(p.type, p)
-        types.append(kind)
-        names.append(key)
-        default = literal(p)
-        value = argument(kind, f'args[{i}]')
-        if default:
-            required = min(required, i)
-            cpp, py = default
-            value = f'(n > {i} && args[{i}] ? {value} : static_cast<{kind}>({cpp}))'
-        hints.append(f'{key}: {hint}' + (f' = {py}' if default else ''))
-        signature.append(key + (f'={py}' if default else ''))
-        values.append(value)
-    result, hint = free_type(c.result_type, c)
-    stub = f"def {name}({', '.join(hints)}) -> {hint}: ..."
-    doc = json.dumps(name + '($module, /' + ''.join(', ' + s for s in signature) + ')\n--\n\n')
-    fn = 'pycpp_free_' + name
-    expr = f"(::{name})({', '.join(values)})"
-    body = expr + '; Py_RETURN_NONE;' if result == 'void' else output(c.result_type, expr)
-    flags = 'METH_NOARGS'
-    args = 'PyObject*'
-    setup = ''
-    if count:
-        flags = 'METH_FASTCALL | METH_KEYWORDS'
-        args = 'PyObject* const* args, Py_ssize_t n, PyObject* kw'
-        check = f'n != {count}' if required == count else f'n < {required} || n > {count}'
-        keys = ', '.join(map(json.dumps, names))
-        setup = f"""
-        PyObject* ordered[{count}];
-        if (kw) {{
-            static constexpr const char* keys[] = {{{keys}}};
-            detail::keywords("{name}", args, n, kw, keys, {count}, {required}, ordered);
-            args = ordered;
-            n = {count};
-        }} else if ({check}) {{
-            detail::type_error("{name}() received the wrong number of arguments");
-        }}"""
-    code = f"""static PyObject* {fn}(PyObject*, {args}) {{
-    namespace detail = ::pycpp_detail;
-    try {{{setup}
-        {body}
-    }} catch (...) {{ return detail::translate(); }}
-}}
-"""
-    entry = f'{{"{name}", reinterpret_cast<PyCFunction>({fn}), {flags}, {doc}}}'
-    return stub, code, entry, [*types, result]
+def function(cursors):
+    group, types, stubs = [], [], []
+    for c in cursors:
+        args = [(identifier(p), *free_type(p.type,p)) for p in c.get_arguments()]
+        result, hint = free_type(c.result_type,c)
+        item = Method(c,identifier(c),args,result,hint)
+        group.append(item)
+        if len(cursors)>1:
+            stubs.append('@_overload')
+        stubs.append(item.stub(free=True))
+        types.extend(t for _,t,_ in args)
+        types.append(result)
+    fn, entry = wrapper(None,group)
+    return '\n'.join(stubs), fn, entry, types
 
 
 def emit(classes, functions, refs, members):
@@ -643,6 +935,10 @@ def emit(classes, functions, refs, members):
         code.append(wrapper)
         methods.append(entry)
     stub = '\n'.join(stubs)
+    if '_ClassVar[' in stub:
+        stub = 'from typing import ClassVar as _ClassVar\n' + stub
+    if '(_Enum)' in stub:
+        stub = 'from enum import Enum as _Enum\n' + stub
     if '@_overload' in stub:
         stub = 'from typing import overload as _overload\n' + stub
     if '_List[' in stub:
@@ -653,12 +949,13 @@ def emit(classes, functions, refs, members):
         stub = 'from typing import Iterator as _Iterator\n\n' + stub
     methods.append('{nullptr, nullptr, 0, nullptr}')
     support = Path(__file__).with_suffix('.hpp').read_text()
-    if any('std::vector<' in t for t in used):
+    families = set(re.findall(r'\bstd::(\w+)', ' '.join(used)))
+    if 'vector' in families:
         support += Path(__file__).with_name('bulk.hpp').read_text()
-    extra = ('map', 'unordered_map', 'set', 'unordered_set', 'tuple', 'array',
-             'optional', 'complex', 'list', 'deque')
-    if any(f'std::{tag}<' in t for t in used for tag in extra):
+    if VALUES or families & (EXTENDED | ADAPTORS):
         support += Path(__file__).with_name('containers.hpp').read_text()
+    if families & ADAPTORS:
+        support += Path(__file__).with_name('adaptors.hpp').read_text()
     size, hooks = '0', ''
     if ref_count:
         owners = {r.owner for r in refs if isinstance(r, Lookup)} | {m.owner for m in members.values()}
@@ -670,6 +967,10 @@ def emit(classes, functions, refs, members):
         size = f'{ref_count} * sizeof(PyObject*)'
         hooks = (', pycpp_detail::ReferenceTypes::traverse, pycpp_detail::ReferenceTypes::clear, '
                  'pycpp_detail::ReferenceTypes::free')
+    if VALUES:
+        support += Path(__file__).with_name('values.hpp').read_text() + value_support()
+    if VARIANTS:
+        support += variant_support()
     cpp = support + '\n'.join(code) + """
 static PyMethodDef pycpp_functions[] = {
     """ + ',\n    '.join(methods) + """

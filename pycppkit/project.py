@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 
 from .runtime import BRIDGE_HEADER, digest, outputs, tools_dir, write
 
@@ -37,7 +38,7 @@ else:
 del _root, _Path
 '''
 OLD_IGNORE = '/__init__.pyi\n/tools/cache/\n/tools/pycpp.json\n__pycache__/\n*.so\n'
-IGNORE = '''# Managed by pycpp. Keep C++ sources and development files local.
+IGNORE_148 = '''# Managed by pycpp. Keep C++ sources and development files local.
 /*
 !/.gitignore
 !/__init__.py
@@ -65,6 +66,39 @@ TabWidth: 4
 UseTab: Never
 AccessModifierOffset: -4
 '''
+MANAGED = ('runtime.py', 'CMakeLists.txt', 'pycpp.hpp')
+
+
+def local_paths(bridge):
+    """Reserved package-relative files and trees. Everything else is editable."""
+    folder = '_pycpp' if bridge else 'tools'
+    return (tuple(f'{folder}/{n}' for n in (*MANAGED, 'pycpp.json')) + ('.clangd',),
+            (f'{folder}/cache', '.cache/clangd'))
+
+
+def local_file(name, bridge):
+    files, trees = local_paths(bridge)
+    return (name in files or name.endswith(('.pyc', '.pyo')) or Path(name).name == '.DS_Store'
+            or '__pycache__' in Path(name).parts
+            or any(name == d or name.startswith(d + '/') for d in trees))
+
+
+def sharing_rules(bridge):
+    files, trees = local_paths(bridge)
+    prefix = '/_pycpp/' if bridge else '/'
+    lines = ['# Managed by pycpp. Share sources and verified Python builds.',
+             '__pycache__/', '*.pyc', '*.pyo', '.DS_Store',
+             *('/' + f for f in files), *('/' + d + '/' for d in trees),
+             '!/.gitignore', '!/__init__.py']
+    if bridge:
+        lines += ['!/_pycpp/', '!/_pycpp/__init__.py']
+    lines.append('!' + prefix + '__init__.pyi')
+    for minor in ('[0-9]', '[0-9][0-9]', '[0-9][0-9]t'):
+        lines.append('!' + prefix + '_native.cpython-3' + minor + '-darwin.so')
+    return '\n'.join(lines) + '\n'
+
+
+IGNORE = sharing_rules(False)
 BRIDGE = {
     '__init__.py': ENTRY,
     '.gitignore': IGNORE,
@@ -100,7 +134,9 @@ BRIDGE_FILES = {
     '__init__.py': PUBLIC_ENTRY,
     '_pycpp/__init__.py': INNER_ENTRY,
     '.clangd': 'CompileFlags:\n  CompilationDatabase: _pycpp/cache/build\n',
-    '.gitignore': '''# Managed by pycpp. Keep C++ sources and development files local.
+    '.gitignore': sharing_rules(True),
+}
+BRIDGE_IGNORE_148 = '''# Managed by pycpp. Keep C++ sources and development files local.
 /*
 !/.gitignore
 !/__init__.py
@@ -111,9 +147,14 @@ BRIDGE_FILES = {
 !/_pycpp/_native.cpython-3[0-9]-darwin.so
 !/_pycpp/_native.cpython-3[0-9][0-9]-darwin.so
 !/_pycpp/_native.cpython-3[0-9][0-9]t-darwin.so
-''',
-}
+'''
+# Projects created by the bulk-conversion revision before the two editions merged.
+RUNTIME_BULK = '4f35be0fcd3c1805c3ab0e16ebc7cf4e35b6d8ab1746b9927f6e6f636f09d733'
+RUNTIME_SHARED = '5195a07030d2545f6912b7ebe3a8a3a107f10ad95751aa337df1f2672cb90073'
+RUNTIME_LOCAL = 'b4fbb7b048a953a6a979488551cd8fc60d43da2f8c895bb500270721dc9a8083'
 RUNTIME_148 = '92a30cabae37b04aedd141f9cedef5a03c2e8d6bf49f58166f444d3785e85a45'
+HEADER_LOCAL_1 = '44dbbbe6eda74c4c5358bd4a706635976d57e5da2fa13c1390646585730cd30c'
+HEADER_148 = 'b12aa91235af75068ae44e5aedc0d399eb863191b427c6b5ef21546def4af5f0'
 RUNTIME_131 = '91af575ab3ebcf0b095256c73efa47b25bbf43659d7c364841fdc91e59b476b1'
 CMAKE_131 = 'e893fc6e2db7518ac0837865898892064ca20a2dd2767b70bc0788ad945c0e9a'
 
@@ -121,7 +162,6 @@ RUNTIME_120 = '9f46810967b2050cdb8d94f18b30f01a176823ba154c79d699a82d9174574494'
 RUNTIME_110 = '7b57b7000488e22791bc5730bae7de8195571a528ad6ee88b3012cd43bcf28aa'
 OLD_RUNTIME = 'bdd8afcb90d5ca48530afd962cfa46126c1532ad955084862258a756f7ac5dfc'
 OLD_CMAKE = '7ff3e0933762b31c9b0422ab91388cc9e318b7c802a9e8a5cc59935849e6b8a4'
-MANAGED = ('runtime.py', 'CMakeLists.txt', 'pycpp.hpp')
 OWNER = 'opus-arc/pycpp:1'
 ROOT_FILES = {'inputs.txt', 'watch.txt', 'success.json', 'last-build.txt', 'lock', 'events.jsonl',
               'generation.json', 'configured.json', 'error.txt', 'checked'}
@@ -154,10 +194,15 @@ def template(name):
 
 
 def managed_file(path):
-    return path.is_file() and not path.is_symlink() and (
-        digest(path) == digest(template(path.name))
-        or (path.name == 'CMakeLists.txt' and digest(path) in (OLD_CMAKE, CMAKE_131))
-        or (path.name == 'runtime.py' and digest(path) in (OLD_RUNTIME, RUNTIME_110, RUNTIME_120, RUNTIME_131, RUNTIME_148)))
+    if path.is_symlink() or not path.is_file():
+        return False
+    sha = digest(path)
+    return (sha == digest(template(path.name))
+            or (path.name == 'pycpp.hpp' and sha in (HEADER_148, HEADER_LOCAL_1))
+            or (path.name == 'CMakeLists.txt' and sha in (OLD_CMAKE, CMAKE_131))
+            or (path.name == 'runtime.py' and sha in (
+                OLD_RUNTIME, RUNTIME_110, RUNTIME_120, RUNTIME_131, RUNTIME_148,
+                RUNTIME_SHARED, RUNTIME_LOCAL, RUNTIME_BULK)))
 
 
 def read_json(path):
@@ -183,52 +228,110 @@ def sample_identity(pkg, sample=SAMPLE):
     return result
 
 
+def binary_rules(bridge):
+    return BRIDGE_IGNORE_148 if bridge else IGNORE_148
+
+
+def select_rules(pkg, bridge, share_sources):
+    # Keep existing private packages private, even on a fresh checkout.
+    path = pkg/'.gitignore'
+    private = binary_rules(bridge)
+    shared = (BRIDGE_FILES if bridge else BRIDGE)['.gitignore']
+    if not path.exists():
+        return private if share_sources is False else shared
+    if matches(path, private):
+        return shared if share_sources is True else private
+    if matches(path, shared) or (not bridge and matches(path, OLD_IGNORE)):
+        return private if share_sources is False else shared
+    if share_sources is not None:
+        raise ValueError(f'Custom {path}. Edit the sharing rules manually. No changes made.')
+    return None
+
+
+def restored_extensions(pkg, output):
+    # A checkout has no private receipt. Only let a build replace an unchanged
+    # committed extension. Rebuilding is still required before pack verifies it.
+    def committed(path):
+        name = str(path.relative_to(pkg))
+        result = subprocess.run(['git', '-C', pkg, 'show', 'HEAD:./' + name], capture_output=True)
+        if result.returncode or result.stdout != path.read_bytes():
+            raise ValueError(f'Uncommitted generated file {path}. Move it aside before init.')
+        return result.stdout
+
+    stub = output/'__init__.pyi'
+    if stub.exists():
+        committed(stub)
+    restored = {}
+    for module in output.glob('_native*.so'):
+        if module.is_symlink() or not module.is_file() or not re.fullmatch(
+                r'_native\.cpython-3\d+t?-darwin\.so', module.name):
+            raise ValueError(f'Unrecognized extension {module}. Move it aside before init.')
+        binary = committed(module)
+        # Require a little-endian arm64 Mach-O bundle, not just a plausible name.
+        if (binary[:8] != bytes.fromhex('cffaedfe0c000001') or
+                binary[12:16] != bytes.fromhex('08000000')):
+            raise ValueError(f'Unexpected binary format in {module}. Move it aside before init.')
+        restored[module.name] = digest(module)
+    return restored
+
+
 def validate_init(pkg, adopt, bridge=False):
     check_paths(pkg)
-    if pkg.with_suffix('.py').exists() or pkg.with_suffix('.py').is_symlink():
+    if os.path.lexists(pkg.with_suffix('.py')):
         raise ValueError('Name collision. Use --package native_cpp or another unused name.')
     if not pkg.exists():
         return 'new'
-    if bridge or tools_dir(pkg).name == '_pycpp':
-        tools = pkg/'_pycpp'
-        if (pkg/BRIDGE_HEADER).is_symlink() or ((pkg/BRIDGE_HEADER).exists() and not (pkg/BRIDGE_HEADER).is_file()):
-            raise ValueError(f'Expected a regular {BRIDGE_HEADER}')
-        if (pkg/'tools/cache/owner.json').exists():
-            raise ValueError('This package uses the original api.hpp layout. Refresh it in place.')
-        if (pkg/'__init__.pyi').exists():
-            raise ValueError(f'Existing {pkg}/__init__.pyi would mask the generated signatures.')
-        if read_json(tools/'cache/owner.json').get('owner') == OWNER:
-            for name in ('__init__.py', '_pycpp/__init__.py', '.gitignore'):
-                if not matches(pkg/name, BRIDGE_FILES[name]):
-                    raise ValueError(f'Unrecognized or modified {pkg/name}. No changes made.')
-            for name in MANAGED:
-                if not managed_file(tools/name):
-                    raise ValueError(f'Unrecognized or modified {tools/name}. No changes made.')
-            return 'update'
-        if (tools.exists() and (not tools.is_dir() or any(tools.iterdir()))) or any(
-                (pkg/name).exists() for name in ('__init__.py', '.gitignore')):
-            raise ValueError(f'Existing Python entry, Git rules or _pycpp contents at {pkg}. No changes made.')
-        if not (adopt or (pkg/BRIDGE_HEADER).is_file()) and any(
-                f.name not in ('_pycpp', '.DS_Store', '.clang-format', '_clang-format', '.editorconfig') for f in pkg.iterdir()):
-            raise ValueError(f'Existing files at {pkg}. Use --adopt for your C++ source folder.')
-        return 'adopt' if (pkg/BRIDGE_HEADER).is_file() else 'new'
-    if (pkg/'.gitignore').is_symlink():
-        raise ValueError('Refusing a symlink at .gitignore')
-    if (pkg/'.gitignore').exists() and not any(matches(pkg/'.gitignore', s) for s in (IGNORE, OLD_IGNORE)):
-        raise ValueError(f'Existing {pkg}/.gitignore left intact. Choose another --package.')
-    if any(matches(pkg/'__init__.py', s) for s in (ENTRY, OLD_ENTRY)):
-        if not (pkg/'tools').exists():
-            raise ValueError('This is an import-only package. Restore your private C++ sources to develop it.')
+    bridge = bridge or tools_dir(pkg).name == '_pycpp'
+    tools = pkg/('_pycpp' if bridge else 'tools')
+    source = pkg/(BRIDGE_HEADER if bridge else 'api.hpp')
+    entries = BRIDGE_FILES if bridge else BRIDGE
+    output = tools if bridge else pkg
+    receipt = read_json(tools/'cache/owner.json')
+    owned = receipt.get('owner') == OWNER
+    if source.is_symlink() or (source.exists() and not source.is_file()):
+        raise ValueError(f'Expected a regular {source}')
+    if bridge and ((pkg/'tools/cache/owner.json').exists() or (pkg/'__init__.pyi').exists()):
+        raise ValueError(f'Existing classic layout or conflicting {pkg}/__init__.pyi.')
+    if (tools.exists() and not tools.is_dir()) or ((pkg/'.gitignore').exists() and not (pkg/'.gitignore').is_file()):
+        raise ValueError(f'Unexpected package paths in {pkg}. No changes made.')
+    if owned or (pkg/'__init__.py').exists():
+        for name, text in entries.items():
+            if name.endswith('__init__.py') and not matches(pkg/name, text):
+                if not bridge and matches(pkg/name, OLD_ENTRY):
+                    continue
+                raise ValueError(f'Unrecognized or modified {pkg/name}. No changes made.')
+        if not owned and not source.is_file():
+            raise ValueError(f'Import-only package. Restore {source} and its sources before init.')
         for name in MANAGED:
-            path = pkg/'tools'/name
-            if name == 'pycpp.hpp' and not path.exists():  # Upgrade a 1.2 package.
-                continue
-            if not managed_file(path):
+            path = tools/name
+            if path.exists() and not managed_file(path):
                 raise ValueError(f'Unrecognized or modified {path}. No changes made.')
-        return 'update'
-    if (adopt and pkg.is_dir() and (pkg/'api.hpp').is_file()
-            and not any((pkg/n).exists() or (pkg/n).is_symlink()
-                        for n in ('tools', '__init__.py', '__init__.pyi'))):
+        stub = output/'__init__.pyi'
+        if stub.exists() and not stub.read_bytes().startswith(b'# Generated by pycpp.'):
+            raise ValueError(f'Unrecognized stub {stub}. No changes made.')
+        if owned:
+            config = tools/'pycpp.json'
+            if config.exists() and receipt.get('config') and digest(config) != receipt['config']:
+                raise ValueError(f'Modified local config {config}. Move it aside before init.')
+            generation = read_json(tools/'cache/generation.json')
+            if stub.exists() and generation.get('stub') and digest(stub) != generation['stub']:
+                raise ValueError(f'Modified stub {stub}. Move it aside before init.')
+            return 'update'
+        if not bridge and matches(pkg/'__init__.py', OLD_ENTRY) and managed_file(tools/'runtime.py'):
+            return 'update'
+        if (tools/'cache').exists() or (tools/'pycpp.json').exists():
+            raise ValueError(f'Unrecognized local state in {tools}. Move it aside before restoring.')
+        return 'restore'
+    if (any((tools/n).exists() for n in (*MANAGED, 'cache', 'pycpp.json', '__init__.py', '__init__.pyi'))
+            or (pkg/'__init__.pyi').exists() or any(output.glob('_native*.so'))):
+        raise ValueError(f'Existing development or Python files in {pkg}. No changes made.')
+    if bridge:
+        if not (adopt or source.is_file()) and any(
+                f.name not in ('_pycpp', '.gitignore', '.DS_Store', '.clang-format', '_clang-format', '.editorconfig')
+                for f in pkg.iterdir()):
+            raise ValueError(f'Existing files at {pkg}. Use --adopt for your C++ source folder.')
+        return 'adopt' if source.is_file() else 'new'
+    if adopt and source.is_file():
         return 'adopt'
     raise ValueError(f'Will not overwrite {pkg}. Use --package native_cpp, or --adopt for an existing api.hpp.')
 
@@ -256,11 +359,16 @@ def refresh_format(pkg):
     write(marker, json.dumps(receipt, sort_keys=True))
 
 
-def install_files(pkg, kind, cfg, bridge=False):
+def install_files(pkg, kind, cfg, bridge, rules):
     tools = pkg/('_pycpp' if bridge else 'tools')
     cache = tools/'cache'
     sample = {BRIDGE_HEADER: BRIDGE_SAMPLE} if bridge else SAMPLE
-    entries = BRIDGE_FILES if bridge else BRIDGE
+    entries = (BRIDGE_FILES if bridge else BRIDGE).copy()
+    if rules is None:
+        del entries['.gitignore']
+    else:
+        entries['.gitignore'] = rules
+    restored = restored_extensions(pkg, tools if bridge else pkg) if kind == 'restore' else {}
     if kind == 'new':
         pkg.mkdir(exist_ok=bridge)
         for name, content in sample.items():
@@ -274,10 +382,16 @@ def install_files(pkg, kind, cfg, bridge=False):
             raise ValueError(f'Unknown owner file at {marker}')
         receipt = {'owner': OWNER, 'sample': sample_identity(pkg, sample) if kind == 'new' else {},
                    'bridge': []}
-    if kind == 'update' and not bridge:
-        for name, old in (('__init__.py', OLD_ENTRY), ('.gitignore', OLD_IGNORE)):
-            if matches(pkg/name, old):
-                write(pkg/name, BRIDGE[name])
+    if restored:
+        write(cache/'exports.json', json.dumps(dict(files={}, restored=restored), sort_keys=True))
+    if not bridge and matches(pkg/'__init__.py', OLD_ENTRY):
+        write(pkg/'__init__.py', ENTRY)
+    if rules is not None and (pkg/'.gitignore').is_file() and not matches(pkg/'.gitignore', rules):
+        if rules == binary_rules(bridge):
+            print('C++ sources stay local. Already tracked files remain in Git. Review git status -uall.')
+        else:
+            print(f'Migrating {pkg}/.gitignore. C++ sources become visible to Git. Review git status -uall.')
+        write(pkg/'.gitignore', rules)
     for name, content in entries.items():
         path = pkg/name
         if not path.exists() and not path.is_symlink():
@@ -285,7 +399,7 @@ def install_files(pkg, kind, cfg, bridge=False):
                 f.write(content)
             if name not in receipt['bridge']:
                 receipt['bridge'].append(name)
-        elif kind == 'update' and matches(path, content) and not marker.exists():
+        elif kind in ('update', 'restore') and matches(path, content) and not marker.exists():
             receipt['bridge'].append(name)
     for name in MANAGED:
         write(tools/name, template(name).read_bytes())
@@ -356,6 +470,9 @@ def clear(pkg, dry_run=False, keep_sources=False):
                 remove.add(pkg/name)
         if current and '.clang-format' in receipt['bridge'] and matches(pkg/'.clang-format', FORMAT):
             remove.add(pkg/'.clang-format')
+        if not current or '.gitignore' in receipt['bridge']:
+            if matches(pkg/'.gitignore', binary_rules(bridge)) or (not bridge and matches(pkg/'.gitignore', OLD_IGNORE)):
+                remove.add(pkg/'.gitignore')
         if not current:
             for name, old in (('__init__.py', OLD_ENTRY), ('.gitignore', OLD_IGNORE)):
                 if matches(pkg/name, old):

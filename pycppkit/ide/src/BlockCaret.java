@@ -19,7 +19,7 @@ import java.util.Set;
 public final class BlockCaret implements EnterHandlerDelegate {
     private static final Set<String> CPP = Set.of("cpp", "cc", "cxx", "h", "hpp", "hh", "hxx", "ipp", "inl");
 
-    private static boolean enabled(PsiFile file) {
+    static boolean enabled(PsiFile file) {
         var vf = file.getVirtualFile();
         return vf != null && vf.getExtension() != null && CPP.contains(vf.getExtension())
             && Bridge.root(vf, file.getProject()) != null && TrustedProjects.isTrusted(file.getProject());
@@ -57,16 +57,29 @@ public final class BlockCaret implements EnterHandlerDelegate {
         if (caret.getCaretCount() != 1 || editor.getSelectionModel().hasSelection()) return Result.Continue;
         Document doc = editor.getDocument();
         int line = doc.getLineNumber(caret.getOffset());
-        if (line < 2) return Result.Continue;
+        if (line < 1 || !enabled(file)) return Result.Continue;
         CharSequence text = doc.getCharsSequence();
         int start = doc.getLineStartOffset(line), end = doc.getLineEndOffset(line);
-        int comma = start - 2;
-        while (comma >= 0 && (text.charAt(comma) == ' ' || text.charAt(comma) == '\t')) --comma;
-        if (comma < 0 || text.charAt(comma) != ',' || !enabled(file)) return Result.Continue;
-        String indent = WrappedArguments.indent(line,
-            n -> text.subSequence(doc.getLineStartOffset(n), doc.getLineEndOffset(n)).toString());
+        String rest = text.subSequence(start, end).toString();
+        String before = text.subSequence(doc.getLineStartOffset(line - 1), start - 1).toString().stripTrailing();
+        if (before.endsWith("{") && (rest.isBlank() || rest.strip().equals("}"))) {
+            String body = BlankLine.indent(file, editor, line, "");
+            String close = BlankLine.indent(file, editor, line, "}");
+            if (body!=null && close!=null) {
+                String insert = rest.isBlank() ? body : body + "\n" + close + "}";
+                if (!rest.equals(insert)) doc.replaceString(start, end, insert);
+                caret.moveToOffset(start + body.length());
+                return Result.Stop;
+            }
+        }
+        boolean closing = rest.stripLeading().startsWith(")") || rest.stripLeading().startsWith("]");
+        if (!rest.isBlank() && !(closing && (before.endsWith(",") || before.endsWith("(")))) return Result.Continue;
+        String indent = before.endsWith(",") ? WrappedArguments.indent(line,
+            n -> text.subSequence(doc.getLineStartOffset(n), doc.getLineEndOffset(n)).toString()) : null;
+        if (indent == null) indent = BlankLine.indent(file, editor, line, "");
         if (indent == null) return Result.Continue;
-        if (!indent.contentEquals(text.subSequence(start, end))) doc.replaceString(start, end, indent);
+        String insert = indent + rest.stripLeading();
+        if (!rest.equals(insert)) doc.replaceString(start, end, insert);
         caret.moveToOffset(start + indent.length());
         return Result.Stop;
     }

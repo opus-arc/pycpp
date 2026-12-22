@@ -8,6 +8,7 @@ import com.intellij.openapi.vfs.VirtualFile;
 import com.redhat.devtools.lsp4ij.*;
 import com.redhat.devtools.lsp4ij.server.*;
 import com.redhat.devtools.lsp4ij.client.features.LSPClientFeatures;
+import com.redhat.devtools.lsp4ij.client.LanguageClientImpl;
 import java.nio.file.*;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -41,6 +42,9 @@ public final class Bridge implements LanguageServerFactory, DocumentMatcher, Pro
             var tools = dir.findChild("_pycpp");
             if (tools == null || tools.findChild("pycpp.json") == null) tools = dir.findChild("tools");
             if (tools != null && tools.findChild("pycpp.json") != null && dir.findChild("__init__.py") != null) {
+                var link = com.intellij.openapi.vfs.VFileProperty.SYMLINK;
+                if (tools.is(link) || tools.findChild("pycpp.json").is(link) || dir.findChild("__init__.py").is(link))
+                    return null;
                 return child.equals(tools) ? null : dir.toNioPath();
             }
             child = dir;
@@ -84,6 +88,16 @@ public final class Bridge implements LanguageServerFactory, DocumentMatcher, Pro
         return LanguageServerFactory.super.createClientFeatures().setCompletionFeature(new CppCompletion());
     }
 
+    @Override public LanguageClientImpl createLanguageClient(Project project) {
+        if (!com.intellij.openapi.application.ApplicationManager.getApplication().isHeadlessEnvironment())
+            return LanguageServerFactory.super.createLanguageClient(project);
+        // Without a window the platform runs progress tasks synchronously on
+        // the LSP reader, blocking delivery of the matching end notification.
+        return new LanguageClientImpl(project) {
+            @Override public void notifyProgress(org.eclipse.lsp4j.ProgressParams ignored) {}
+        };
+    }
+
     public StreamConnectionProvider createConnectionProvider(Project p) {
         return new ProcessStreamConnectionProvider(List.of("/usr/bin/xcrun", "clangd",
             "--background-index", "-j=2", "--header-insertion=never",
@@ -99,8 +113,17 @@ public final class Bridge implements LanguageServerFactory, DocumentMatcher, Pro
 
     // Also handles an init performed from Terminal while the project is already open.
     public void fileOpened(FileEditorManager mgr, VirtualFile f) {
-        if (f.getExtension() == null || !List.of("cpp","cc","cxx","hpp","h","hh","hxx").contains(f.getExtension())) return;
+        if (f.getExtension() == null || !List.of("cpp","cc","cxx","hpp","h","hh","hxx","inl","ipp").contains(f.getExtension())) return;
         Project p = mgr.getProject();
-        if (match(f, p)) p.getService(Watch.class).attach(root(f, p));
+        if (match(f, p)) {
+            Watch watch = p.getService(Watch.class);
+            watch.attach(root(f, p));
+            watch.readStyle(f);
+        }
+    }
+
+    public void fileClosed(FileEditorManager mgr, VirtualFile f) {
+        Watch watch = mgr.getProject().getServiceIfCreated(Watch.class);
+        if (watch!=null) watch.forgetStyle(f);
     }
 }

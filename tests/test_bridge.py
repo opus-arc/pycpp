@@ -91,7 +91,7 @@ class Bridge(unittest.TestCase):
         self.bridge.write_text('#include "storage.hpp"\n')
         error = self.call(CLI, 'sync', 'example', fail=True)
         self.assertIn('storage.hpp:2:', error)
-        self.assertIn('public data member State::count', error)
+        self.assertIn('public data member State::parent', error)
         self.assertIn('separate header', error)
         self.assertEqual(self.stub.read_bytes(), stub)
         api = self.pkg/'counter.hpp'
@@ -137,7 +137,9 @@ class Bridge(unittest.TestCase):
         self.call(CLI, 'pack', 'example', '--python', sys.executable)
         self.call('git', 'add', 'example')
         tracked = self.call('git', 'ls-files').splitlines()
-        self.assertEqual(len(tracked), 5, tracked)
+        self.assertIn('example/user.hpp', tracked)
+        self.assertIn('example/'+HEADER, tracked)
+        self.assertFalse(any('/cache/' in f or f.endswith('runtime.py') for f in tracked))
         copy = self.root/'consumer'
         for file in tracked:
             (copy/file).parent.mkdir(parents=True, exist_ok=True)

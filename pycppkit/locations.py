@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 
-from .project import OWNER, build_output, check_paths, lock_for_clear, read_json, refresh_format, template, validate_init
+from .project import ENTRY, OLD_ENTRY, PUBLIC_ENTRY, matches, OWNER, build_output, check_paths, lock_for_clear, read_json, refresh_format, template, validate_init
 from .runtime import BRIDGE_HEADER, tools_dir, write
 
 
@@ -67,21 +67,23 @@ def initialization(root, opts):
         pkg = destination(root, Path(parent)/arg, arg)
     elif not arg or name or arg == '.':
         pkg = destination(root, arg or '.', name or 'cpp')
-        return pkg, tools_dir(pkg).name == '_pycpp'
+        return pkg, tools_dir(pkg).name == '_pycpp' or matches(pkg/'__init__.py', PUBLIC_ENTRY)
     else:
         leaf = Path(arg).name
         if not leaf.isidentifier() or keyword.iskeyword(leaf):
             raise ValueError('Use a Python name. For a parent directory use pycpp init NAME PARENT.')
         pkg = destination(root, arg, leaf)
+        if matches(pkg/'__init__.py', PUBLIC_ENTRY):
+            return pkg, True
         if not (pkg/BRIDGE_HEADER).exists() and tools_dir(pkg).name != '_pycpp':
             # Re-running a 1.3 init should not put a second package around folder/cpp.
-            if (pkg/'cpp/tools/cache/owner.json').is_file() or (opts.adopt and (pkg/'cpp/api.hpp').is_file()):
+            if (pkg/'cpp/tools/cache/owner.json').is_file() or matches(pkg/'cpp/__init__.py', ENTRY) or (opts.adopt and (pkg/'cpp/api.hpp').is_file()):
                 return destination(root, arg, 'cpp'), False
             if leaf == 'cpp' and Path(arg).parent != Path('.'):
                 return pkg, False
     if pkg.name == '_pycpp':
         raise ValueError('_pycpp is reserved for generated files.')
-    if (pkg/'tools/cache/owner.json').exists():
+    if (pkg/'tools/cache/owner.json').exists() or any(matches(pkg/'__init__.py', t) for t in (ENTRY, OLD_ENTRY)):
         return pkg, False
     return pkg, True
 

@@ -102,31 +102,30 @@ template<class V> V read_vector(PyObject* obj) {
             Py_ssize_t i = 0;
             // Only exact scalars here. Take a snapshot before the first
             // __index__ or __float__ can resize the list or replace an item.
-            for (; i < n; ++i) {
-                auto* item = items[i];
-                if constexpr (numeric_pair<T>) {
-                    if (!PyTuple_CheckExact(item) || PyTuple_GET_SIZE(item) != 2 ||
-                        !exact_scalar<typename T::first_type>(PyTuple_GET_ITEM(item, 0)) ||
-                        !exact_scalar<typename T::second_type>(PyTuple_GET_ITEM(item, 1))) break;
-                    values[i] = from<T>(item);
-                } else if constexpr (std::is_same_v<T, pycpp::Int>) {
-                    if (!PyLong_CheckExact(item)) break;
-                    values[i] = pycpp::Int::borrow(item);
-                } else if constexpr (std::is_floating_point_v<T>) {
-                    if (PyFloat_CheckExact(item)) values[i] = static_cast<T>(PyFloat_AS_DOUBLE(item));
-                    else if (PyLong_CheckExact(item)) {
-                        double x = PyLong_AsDouble(item);
-                        if (x == -1 && PyErr_Occurred()) throw PythonError{};
-                        values[i] = static_cast<T>(x);
-                    } else break;
-                } else if constexpr (std::is_same_v<T, bool>) {
-                    if (!PyBool_Check(item)) break;
-                    values[i] = item == Py_True;
-                } else {
-                    if (!PyLong_CheckExact(item)) break;
-                    values[i] = integer<T>(item);
+            try {
+                for (; i < n; ++i) {
+                    auto* item = items[i];
+                    if constexpr (numeric_pair<T>) {
+                        if (!PyTuple_CheckExact(item) || PyTuple_GET_SIZE(item) != 2 ||
+                            !exact_scalar<typename T::first_type>(PyTuple_GET_ITEM(item, 0)) ||
+                            !exact_scalar<typename T::second_type>(PyTuple_GET_ITEM(item, 1))) break;
+                        values[i] = from<T>(item);
+                    } else if constexpr (std::is_same_v<T, pycpp::Int>) {
+                        if (!PyLong_CheckExact(item)) break;
+                        values[i] = pycpp::Int::borrow(item);
+                    } else if constexpr (std::is_floating_point_v<T>) {
+                        if (PyFloat_CheckExact(item)) values[i] = static_cast<T>(PyFloat_AS_DOUBLE(item));
+                        else if (PyLong_CheckExact(item)) values[i] = from<T>(item);
+                        else break;
+                    } else if constexpr (std::is_same_v<T, bool>) {
+                        if (!PyBool_Check(item)) break;
+                        values[i] = item == Py_True;
+                    } else {
+                        if (!PyLong_CheckExact(item)) break;
+                        values[i] = integer<T>(item);
+                    }
                 }
-            }
+            } catch (...) { element_error("vector", i); }
             if (i == n) return values;
         } else if constexpr (std::is_arithmetic_v<T> && !std::is_same_v<T, bool>) {
             V values;
@@ -142,7 +141,7 @@ template<class V> V read_vector(PyObject* obj) {
         auto n = PyTuple_GET_SIZE(seq);
         result.reserve(n);
         for (Py_ssize_t i = 0; i < n; ++i)
-            result.push_back(from<T>(PyTuple_GET_ITEM(seq, i)));
+            result.push_back(element<T>(PyTuple_GET_ITEM(seq, i), "vector", i));
     } catch (...) { Py_DECREF(seq); throw; }
     Py_DECREF(seq);
     return result;

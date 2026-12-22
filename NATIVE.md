@@ -2,7 +2,7 @@
 
 Use PyCpp 1.3.1 or newer for native free functions. Refresh an existing project with
 `pycpp init` once, or use `pycpp init --adopt` for a source-only folder with `cpp/api.hpp`.
-Keep a backup of hand-written sources. The package's sharing rules still ignore C++ source files.
+Package Git rules share editable sources and verified Python builds. Refresh existing projects with `pycpp init` and review newly visible paths before committing. Use `pycpp pack` for each ABI you ship. A trusted source checkout can resume development with the same init command.
 
 ## Free functions
 
@@ -10,7 +10,7 @@ In a named 1.4 package, declare global functions and classes directly in
 `pycpp-bridge.hpp` or in local headers it includes directly. Classic packages
 use `api.hpp` or `api_*.hpp`. Supply a single implementation
 in a .cpp file or an inline definition in the public header. Use named parameters
-and one public declaration per name. Overloads, templates, variadic functions,
+and one declaration per signature. Templates, variadic functions,
 consteval functions and non-inline header definitions are outside this interface.
 
 A function with arguments uses CPython METH_FASTCALL with METH_KEYWORDS.
@@ -26,32 +26,74 @@ functions share the same argument conversion and C++ exception handling.
 ## Classes
 
 Declare a top-level concrete class or struct in an existing public header. Define methods
-there or in any implementation file under the package. Only public methods are exported.
+there or in any implementation file under the package. Only public members are exported.
 No changes to auto-save, Run, Debug, import syntax, or the package name are needed.
 A package can export both classes and functions in a single extension.
 The type owns its C++ value in place. There is no Python method forwarding layer.
 
 | C++ declaration | Python protocol |
 | --- | --- |
-| Implicit constructor or public constructors with distinct argument counts | `C(...)` |
+| Implicit constructor or distinguishable public constructors | `C(...)` |
 | `size()` returning an integral count | `len(c)` |
 | `operator[](key)`, otherwise a non-void `get(key)` | `c[key]` |
 | `void set(key, value)` with a getter | `c[key] = value` |
 | `void erase(key)` with a getter | `del c[key]` |
 | `std::string str()`, `std::string repr()` | `str(c)`, `repr(c)` |
-| `C operator+(const C& rhs) const` | `c + other` |
+| Same-type arithmetic operators | `c + other`, `c - other`, `c * other`, `c / other` |
 | `bool operator==(const C& rhs) const`, `bool operator<(const C& rhs) const` | equality and ordering between instances of the same class |
-| `begin()` and `end()`, otherwise a vector-returning `keys()` or `values()` | `iter(c)` over a snapshot |
+| `operator()` | `c(x)` |
+| `begin()` and `end()`, otherwise a sequence-returning `keys()` or `values()` | `iter(c)` over a snapshot |
 
 Named methods remain callable except for the iterator pair, which only generates
-`__iter__`. Empty, one-argument and multi-argument methods use METH_NOARGS, METH_O
-and METH_FASTCALL. Class arguments are positional-only. Public parameters need Python-safe
-names. Operator operands use the same class by value or const reference. Equality disables
-identity hashing. A class that defines only ordering keeps Python identity equality.
+`__iter__`. Ordinary methods, static methods and constructors accept keyword arguments
+and simple literal defaults. The dedicated single-`pycpp::Int` handle path and Python
+protocol slots keep positional arguments. Operator operands use the same class by
+value or const reference. Equality disables identity hashing.
+
+### Fields and value types
+
+```cpp
+#include <vector>
+enum class Mode { fast, careful };
+struct Point { int x = 0; int y = 0; };
+class Stats {
+public:
+    const int id = 1;
+    std::vector<Point> points;
+    Mode mode = Mode::fast;
+    static constexpr int limit = 64;
+    inline static int total = 0;
+    static int add(int x, int amount = 1) { return x + amount; }
+};
+```
+
+```python
+s = cpp.Stats()
+s.mode = cpp.Mode.careful
+p = cpp.Point(x=1, y=2)
+rows = s.points
+rows.append(p)
+s.points = rows
+cpp.Stats.set_total(7)
+assert cpp.Stats.total == 7 and cpp.Stats.add(x=2) == 3
+```
+
+Public instance fields use checked getters and setters. `const` fields are read-only.
+A container or value struct is a snapshot. Edit the snapshot and assign it back.
+A static data member has a class-level getter. Write mutable static data through
+`Class.set_name(value)` so replacing a type attribute cannot silently shadow C++
+storage. Define static members in C++ or use `inline static`. Private fields stay hidden.
+
+Simple exported, copyable `struct` values work in arguments, results and nested containers.
+A plain aggregate with public fields supports the default and all-field constructors.
+Use named parameters for other constructors. Values must be safe to copy. Raw pointers,
+reference fields, volatile storage and mutable object keys are excluded. A scoped
+`enum class` maps to a Python `Enum` with checked member types. For pointer-based
+objects use a direct member view or a stable lookup as described below.
 
 ### Nested values
 
-In 1.4.8, the following types compose recursively in free functions, methods
+The following types compose recursively in free functions, methods, fields
 and constructor arguments. Pass values or const references. The generator
 resolves C++ type aliases and emits the complete Python type in the stub.
 
@@ -68,6 +110,16 @@ resolves C++ type aliases and emits the complete Python type in the stub.
 | `std::map<K,V>`, `std::unordered_map<K,V>` | `dict[K,V]` |
 | `std::set<T>`, `std::unordered_set<T>` | `set[T]` |
 | `std::optional<T>` | `T` or `None` |
+| `std::queue<T>`, `std::forward_list<T>` | `list[T]` in front-to-back order |
+| `std::stack<T>` | `list[T]` with the top at the end |
+| `std::priority_queue<T>` | `list[T]` with the highest priority first |
+| `std::multiset<T>`, `std::unordered_multiset<T>` | `list[T]` including repetitions |
+| `std::multimap<K,V>`, `std::unordered_multimap<K,V>` | `list[tuple[K,V]]` including repeated keys |
+| `std::valarray<T>` | `list[T]` of numbers |
+| `std::bitset<N>` | Nonnegative Python integer of up to N bits |
+| `std::byte` | Python integer in 0–255 |
+| `std::variant<Ts...>` | Union of distinguishable Python types |
+| `std::monostate` | `None` |
 
 For example, a pair of integers can identify the positions where that pair occurs.
 
@@ -88,16 +140,73 @@ Use a Python dict for map arguments and a tuple for pair or tuple arguments.
 Map keys and set elements must be hashable in Python. The chosen C++ container
 must also support the required comparison or hash. Supply a suitable hasher
 for unordered containers when the standard library has none for the key type.
-Nested optionals share the same Python representation for missing values.
-Containers hold supported values. Object pointers are handled separately.
+Nested `optional<optional<T>>` would lose the distinction between null states and
+is rejected. Duplicate keys or set elements after conversion raise an error.
+
+### Queues and repeated keys
+
+```cpp
+#include <queue>
+#include <utility>
+using Row = std::pair<int, std::pair<int, int>>;
+using Heap = std::priority_queue<Row>;
+inline Heap priorities(Heap rows) { return rows; }
+```
+
+```python
+rows = [(3, (1, 4)), (7, (0, 2)), (3, (1, 4))]
+assert cpp.priorities(rows) == [(7, (0, 2)), (3, (1, 4)), (3, (1, 4))]
+```
+
+Input builds a queue by pushing each item in order. Output uses repeated
+`top()` and `pop()` on a snapshot. A default heap puts the largest pair first,
+breaking ties by the second element in descending order. A `std::greater<Row>`
+heap puts the smallest first. Equivalent priorities have no stability guarantee.
+If frequency ties must select the smallest pair, use a comparator for that rule.
+Converting the whole heap costs O(n log n). Keep the heap in C++ and return
+one item at a time when only the top is needed.
+
+Unordered multi-containers preserve multiplicity with unspecified iteration order.
+For compound keys, the optional helper header also offers
+`pycpp::unordered_multimap<K,V>` and `pycpp::unordered_multiset<T>`.
+Variant conversion distinguishes Python types before conversion. For example,
+`std::variant<int, std::string, std::monostate>` accepts an integer, string or None.
+Use distinct shapes or an explicit tag for alternatives such as int and long
+or two vector types that would be indistinguishable in Python.
+
+### Unordered maps and sets
+
+`std::unordered_map<int, int>` and maps with string keys or a custom hasher work
+unchanged. `std::unordered_map<std::pair<int, int>, int> table;` fails with Apple's
+C++17 and C++20 standard library because the default pair hash is unavailable.
+Use the optional aliases for composite keys. The named package header is shown
+below. For classic packages include `"tools/pycpp.hpp"`.
+
+```cpp
+#include "_pycpp/pycpp.hpp"
+#include <set>
+using Pair = std::pair<int, int>;
+using Positions = pycpp::unordered_map<Pair, std::set<int>>;
+using Seen = pycpp::unordered_set<Pair>;
+inline Positions echo(const Positions& x) { return x; }
+```
+
+```python
+assert cpp.echo({(1, 2): {0, 3}}) == {(1, 2): {0, 3}}
+```
+
+These aliases reuse the standard hash for each supported key and combine hashes
+of pair, tuple and array elements recursively. They leave `std` untouched. A fresh
+source checkout obtains the support header when you run `pycpp init`.
 
 ### Constructor overloads and map results
 
-In 1.4.6 each public constructor can take a different number of positional
-arguments. PyCpp selects the constructor by count before converting the
-arguments and emits one `@overload` signature per constructor in the stub.
-Constructors with the same argument count still conflict, even when their
-types differ. Class parameters cannot have default arguments.
+Overloads on constructors, free functions and ordinary methods are selected by
+argument names, arity and unambiguous Python types before converting inputs.
+The generated stub lists every overload. `inspect.signature` exposes one signature
+for non-overloaded callables. A Python integer cannot distinguish `int` from `long`
+in an otherwise identical call. Such calls raise `TypeError`. Use distinct names
+for that case. Iterators are never consumed to guess which overload to use.
 
 A method or free function returning a `std::map` by value or const reference
 produces a new Python dictionary in C++ iteration order. Mutating the dict
@@ -137,10 +246,15 @@ supported scalar values. A snapshot avoids dangling native iterators after mutat
 Use an explicit C++ bulk method for repeated work. A batch of integers can be accepted as
 `const std::vector<std::uint32_t>& ids`. Releasing the GIL is outside this interface.
 
-Public fields, virtual or static methods, overloaded methods, default arguments on class
-methods, inheritance, class templates, user-defined pointer ownership, and over-aligned
+For a batch of exported records, returning `const std::vector<Row>&` gives Python
+an independent snapshot. Returning a vector by value lets the binding move its
+owned records into Python objects when their C++ move constructors are safe.
+Both forms yield an ordinary Python list. A pointer to a removable node needs
+a [checked reference](#borrowed-objects) to preserve its identity.
+
+Virtual methods, inheritance, class templates, user-defined pointer ownership and over-aligned
 objects are outside this subset. Keep helpers private. Use a non-throwing destructor.
-For a helper struct with data members or raw pointers, put the struct in a
+To keep an internal helper struct or raw pointers private, put the struct in a
 separate header. Include it from the public class header, and include only
 the public class header from `pycpp-bridge.hpp`. The helper remains available
 to C++ and its edits are tracked without exposing its fields to Python.

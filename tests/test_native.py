@@ -63,6 +63,14 @@ inline std::vector<std::pair<int,int>> pairs(std::vector<std::pair<int,int>> x) 
             with raises(TypeError): cpp.keep([huge, True])
             with raises(ValueError): cpp.invalid()
             assert sys.getrefcount(huge) == before
+            # The direct loop adds the failing index just once on its way out.
+            for fn, data, where in (
+                (cpp.ids, [1, 2, 2**31], 'vector[2]'),
+                (cpp.scores, (1., 10**400), 'vector[1]'),
+                (cpp.pairs, [(0, 0), (2, 2**70)], 'vector[1] -> pair[1]'),
+            ):
+                with raises(OverflowError) as err: fn(data)
+                assert where in str(err.exception), err.exception
             assert cpp.flags([True, False]) == [True, False]
             with raises(TypeError): cpp.flags([True, 0])
             for code in 'ilq':
@@ -168,8 +176,8 @@ public:
                 with raises(TypeError): obj.read(2)
                 obj.clear()
                 with raises(ReferenceError): obj.read(ref)
-            with raises(TypeError): cls(k=1)
-            with raises(TypeError): cls.__new__(cls, k=1)
+            assert cls(k=1).find(1).key == 1
+            assert cls.__new__(cls, k=1).find(1).key == 1
             with raises(TypeError): cls(1, 2)
             class Reenter:
                 def __index__(self):
@@ -212,7 +220,7 @@ struct Plain {};
             assert len(cpp.Buffer(iter([4, 8]))) == 2
             assert len(cpp.Buffer(2, 3)) == 6
             with raises(TypeError): cpp.Buffer(1, 2, 3)
-            with raises(TypeError): cpp.Buffer(items=[1])
+            assert len(cpp.Buffer(items=[1])) == 1
             with raises(TypeError): cpp.Buffer(None)
             with raises(TypeError): cpp.Buffer([None])
             with raises(OverflowError): cpp.Buffer([2**90])
@@ -224,10 +232,10 @@ struct Plain {};
         self.assertEqual(stub.count('from typing import overload as _overload'), 1)
         self.assertEqual(stub.count('@_overload'), 3)
         self.assertIn('def __init__(self, /) -> None', stub)
-        self.assertIn('def __init__(self, items: list[int], /) -> None', stub)
-        self.assertIn('def __init__(self, width: int, height: int, /) -> None', stub)
-        self.h.write_text('struct Bad { Bad(int i); Bad(double d); };')
-        self.assertIn('different argument counts', self.cmd(CLI, 'sync', fail=True))
+        self.assertIn('def __init__(self, /, items: list[int]) -> None', stub)
+        self.assertIn('def __init__(self, /, width: int, height: int) -> None', stub)
+        self.h.write_text('struct Bad { Bad(int* i); Bad(double d); };')
+        self.assertIn('unsupported type', self.cmd(CLI, 'sync', fail=True))
         self.assertEqual(self.stub.read_text(), stub)
         self.h.write_text('struct Single { Single() = default; };')
         self.check('assert type(cpp.Single()) is cpp.Single')
@@ -533,8 +541,8 @@ public:
             assert sys.getrefcount(r) == before
         """)
         stub = self.stub.read_text()
-        self.assertIn('def item(self, key: int, /) -> RackItemRef', stub)
-        self.assertIn('def mix(self, entry: RackItemRef, output: RackChannelRef, /) -> float', stub)
+        self.assertIn('def item(self, /, key: int) -> RackItemRef', stub)
+        self.assertIn('def mix(self, /, entry: RackItemRef, output: RackChannelRef) -> float', stub)
 
     def test_child_pointer_results(self):
         (self.pkg/'objects.hpp').write_text('struct Entry { int key; int value; };\n')
@@ -584,8 +592,8 @@ public:
             assert sys.getrefcount(p) == before
         """)
         stub = self.stub.read_text()
-        self.assertIn('def at(self, pos: int, /) -> PlaylistEntryRef', stub)
-        self.assertIn('def bump(self, entry: PlaylistEntryRef, amount: int, /) -> PlaylistEntryRef', stub)
+        self.assertIn('def at(self, /, pos: int) -> PlaylistEntryRef', stub)
+        self.assertIn('def bump(self, /, entry: PlaylistEntryRef, amount: int) -> PlaylistEntryRef', stub)
 
     def test_invalid_references(self):
         (self.pkg/'objects.hpp').write_text('struct Item {};\n')
@@ -711,7 +719,7 @@ public:
             assert a.add(4,0.5,True)==4.5
             with raises(TypeError): a.add()
             with raises(TypeError): a.add(1,2,1)
-            with raises(TypeError): a.add(1,2,enabled=True)
+            assert a.add(1,2,enabled=True)==3
         """)
         self.assertNotIn('pybind11', (self.pkg / 'tools/cache/bindings.cpp').read_text())
         for name in ('__getitem__','__setitem__','__delitem__','__iter__','__add__','__lt__','__eq__'):
@@ -784,7 +792,7 @@ class Sample { public: double eval(double x) { return affine(x); } };
                      'inline int value(int x=1+2) { return x; }',
                      'inline int value(int x) = delete;',
                      'consteval int value(int x) { return x; }',
-                     'int value(int x); double value(double x);',
+                     'int value(int x); double value(double* x);',
                      'double* value();', 'void value(int, ...);'):
             with self.subTest(decl=decl):
                 self.h.write_text(decl)
@@ -812,8 +820,8 @@ class Sample { public: double eval(double x) { return affine(x); } };
         before = self.stub.read_bytes()
         for decl in ('class A { A(); };', 'struct A { ~A() = delete; };',
                      'struct A { int get(int id) &&; };', 'struct A { int* data(); };',
-                     'struct A { int f(); int f(int x); };', 'struct A { int f(int x=0); };',
-                     'struct A { int begin(); };', 'struct A { int public_data; };'):
+                     'struct A { int f(); static int f(int x); };', 'struct A { int f(int x=1+2); };',
+                     'struct A { int begin(); };', 'struct A { int* public_data; };'):
             with self.subTest(decl=decl):
                 self.h.write_text(decl)
                 self.assertIn('api.hpp', self.cmd(CLI, 'sync', fail=True))
@@ -829,3 +837,368 @@ class Sample { public: double eval(double x) { return affine(x); } };
         self.cmd(CLI, 'init', '--no-ide', '--python', sys.executable, fail=True)
         self.cmd(CLI, 'clear')
         self.assertEqual(helper.read_text(), 'local edits')
+
+    def test_record_vector_snapshot_and_transfer(self):
+        self.h.write_text("""
+#include <utility>
+#include <vector>
+struct Row {
+    std::vector<int> ids;
+    int index;
+};
+class Batch {
+    std::vector<Row> rows;
+public:
+    Batch(std::vector<Row> items) : rows(std::move(items)) {}
+    const std::vector<Row>& snapshot() const { return rows; }
+    std::vector<Row> take() { return std::exchange(rows, {}); }
+};
+""")
+        self.check("""
+            import array, gc
+            first = cpp.Row(array.array('i', [3, 5]), 7)
+            batch = cpp.Batch(items=[first, cpp.Row([], 8)])
+            first.ids = [42]
+            snapshot = batch.snapshot()
+            assert snapshot[0].ids == [3, 5] and snapshot[0] is not first
+            snapshot[0].ids = [91]
+            taken = batch.take()
+            assert batch.snapshot() == []
+            del batch
+            gc.collect()
+            assert [(r.index, r.ids) for r in taken] == [(7, [3, 5]), (8, [])]
+            assert snapshot[0].ids == [91]
+        """)
+
+    def test_value_fields_enums_signatures_and_overloads(self):
+        self.h.write_text(r"""
+#include <vector>
+#include <map>
+#include <optional>
+#include <string>
+enum class Mode : unsigned char { Quiet = 1, Normal = 7 };
+struct Point {
+    int x = 0;
+    int y = 0;
+    Point operator-(const Point& b) const {return {x-b.x,y-b.y};}
+    Point operator*(const Point& b) const {return {x*b.x,y*b.y};}
+    bool operator<=(const Point& b) const {return x<=b.x;}
+};
+class Stats {
+    int secret = 11;
+public:
+    int count;
+    const int id=8;
+    std::vector<int> xs;
+    std::map<int,Point> table;
+    Mode mode = Mode::Normal;
+    static constexpr int LIMIT=17;
+    inline static int live=3;
+    Stats(int n = 2) : count(n) {}
+    int add(int n, int delta = 1) {return count+n+delta;}
+    std::string label(const std::string& prefix = "a") {return prefix;}
+    static int combine(int a,int b=3) {return a+b;}
+    static void bump() {++live;}
+    static Point offset(Point p) {return {p.x+1,p.y};}
+    int choose(int i) {return i;}
+    int choose(double d) {return 2;}
+    int choose(const std::string& s) {return 3;}
+    int choose(int x, int y) {return x+y;}
+};
+struct Entry {
+    int kind;
+    Entry(int n):kind(n) {}
+    Entry(const std::string& text):kind(text.size()) {}
+};
+using Row = std::vector<std::optional<Point>>;
+inline Row points(const Row& input) {return input;}
+inline std::vector<Mode> modes(std::vector<Mode> x) {return x;}
+inline int pick(int i) {return i;}
+inline int pick(std::string text) {return text.size();}
+inline int similar(int i) {return 1;}
+inline int similar(long i) {return 2;}
+inline int ambiguous(std::vector<int> values) {return 1;}
+inline int ambiguous(std::vector<double> values) {return 2;}
+""")
+        self.check("""
+            import inspect, unittest
+            raises=unittest.TestCase().assertRaises
+            assert str(inspect.signature(cpp.Stats))=='(n=2)'
+            s=cpp.Stats(n=4)
+            assert str(inspect.signature(s.add))=='(n, delta=1)'
+            assert str(inspect.signature(cpp.Stats.combine))=='(a, b=3)'
+            assert s.id==8 and s.count==4 and not hasattr(s,'secret')
+            s.count = 7
+            assert s.add(n=2)==10 and s.add(delta=3,n=1)==11
+            assert s.label()=='a' and s.label(prefix='b')=='b'
+            assert cpp.Stats.combine(2)==s.combine(b=3,a=2)==5
+            assert cpp.Stats.LIMIT==17 and s.LIMIT==17
+            cpp.Stats.set_live(10)
+            s.bump()
+            assert cpp.Stats.live==s.live==11
+            with raises(AttributeError): s.id=1
+            with raises(TypeError): cpp.Stats.LIMIT=1
+            with raises(TypeError): cpp.Stats.live=5
+            with raises(AttributeError): s.live=0
+            with raises(TypeError): del s.xs
+            with raises(TypeError): s.count='bad'
+            with raises(TypeError): s.add(1,n=2)
+            with raises(TypeError): s.add(unknown=1)
+            with raises(TypeError): cpp.Stats(2,n=3)
+            assert s.count==7
+            s.xs=[2,3]
+            v=s.xs
+            v.append(4)
+            assert s.xs==[2,3]
+            s.xs=v
+            assert s.xs==[2,3,4]
+            with raises(TypeError): s.xs=[1,'wrong']
+            assert s.xs==v
+            assert cpp.Entry(6).kind==6 and cpp.Entry('abc').kind==3 and cpp.Entry(text='a').kind==1
+            assert s.choose(9)==9 and s.choose(2.5)==2 and s.choose('a')==3 and s.choose(y=4,x=1)==5
+            assert cpp.pick(8)==8 and cpp.pick(text='abc')==3
+            with raises(TypeError): cpp.similar(1)
+            gen=iter([2,3])
+            with raises(TypeError): cpp.ambiguous(gen)
+            assert list(gen)==[2,3]
+            with raises(TypeError): cpp.ambiguous([])
+            p=cpp.Point(x=2,y=3)
+            assert cpp.Point().x==0 and cpp.Stats.offset(p).x==3
+            assert (p-cpp.Point(1,2)).x==1 and (p*p).y==9 and p<=p
+            s.table={1:p}
+            p.x=9
+            assert s.table[1].x==2
+            row=cpp.points([p,None])
+            assert row[0].x==9 and row[0] is not p and row[1] is None
+            with raises(TypeError): cpp.points([s])
+            assert s.mode is cpp.Mode.Normal
+            s.mode=cpp.Mode.Quiet
+            assert cpp.modes([s.mode])==[cpp.Mode.Quiet]
+            with raises(TypeError): s.mode=1
+            assert s.mode is cpp.Mode.Quiet
+        """)
+        stub=self.stub.read_text()
+        for token in ('class Mode(_Enum)', 'def id(self) -> int:', 'LIMIT: _ClassVar[int]',
+                      '@staticmethod', 'def add(self, /, n: int, delta: int = 1)',
+                      'table: dict[int, Point]', 'class Point:', 'def pick(text: str) -> int'):
+            self.assertIn(token,stub)
+        self.assertNotIn('secret',stub)
+
+    def test_hash_aliases_ranges_and_nested_errors(self):
+        (self.pkg/'hash.hpp').write_text("""
+#pragma once
+#include <utility>
+struct PairHash {
+    unsigned operator()(const std::pair<int,int>& pair) const {return (unsigned)pair.first;}
+};
+""")
+        self.h.write_text(r"""
+#include "tools/pycpp.hpp"
+#include "hash.hpp"
+struct PublicHash { unsigned operator()(const std::pair<int,int>& p) const {return p.second;} };
+#include <set>
+#include <string>
+#include <vector>
+#include <map>
+#include <optional>
+#include <complex>
+using Pair = std::pair<int,int>;
+using Positions = pycpp::unordered_map<Pair, std::set<int>>;
+using Key = std::tuple<Pair,std::array<int,2>,std::string>;
+using Keys = pycpp::unordered_set<Key>;
+using Manual = std::unordered_map<Pair,int,PairHash>;
+inline Positions echo(const Positions& x) {return x;}
+inline Keys seen(Keys x) {return x;}
+inline Manual manual(Manual x) {return x;}
+using Other = std::unordered_map<Pair,int,PublicHash>;
+inline Other other(Other x) {return x;}
+inline std::unordered_map<int,int> ints(std::unordered_map<int,int> x) {return x;}
+using Data = std::map<Pair,std::vector<std::optional<std::array<unsigned char,2>>>>;
+inline Data data(const Data& d) {return d;}
+using Range = std::tuple<int8_t,uint8_t,int16_t,uint16_t,int32_t,uint32_t,int64_t,uint64_t,float,double,bool,std::string,std::complex<float>>;
+inline Range widths(Range x) {return x;}
+inline std::optional<int> option(std::optional<int> n=std::nullopt){return n;}
+""")
+        self.check("""
+            import unittest
+            raises=unittest.TestCase().assertRaises
+            p={(1,2):{0,3}, (4,5):set()}
+            assert cpp.echo(p)==p and cpp.echo({})=={}
+            assert cpp.ints({1:2})=={1:2}
+            assert cpp.other({(2,5):4})=={(2,5):4} and cpp.PublicHash()(p=(2,5))==5
+            k={((1,-2),(3,4),'x'), ((1,-2),(4,3),'x')}
+            assert cpp.seen(k)==k and cpp.manual({(1,2):3})=={(1,2):3}
+            x={(-1,2):[None,(255,0)]}
+            assert cpp.data(x)==x
+            with raises(TypeError) as err: cpp.data({(1,2):[(1,'two')]})
+            assert all(t in str(err.exception) for t in ('map value[0]','vector[0]','array[1]')), err.exception
+            with raises(OverflowError): cpp.data({(1,2):[(0,256)]})
+            with raises(ValueError): cpp.echo({(1,2):[1,1]})
+            limits=(-128,255,-32768,65535,-2**31,2**32-1,-2**63,2**64-1,0.5,2.75,True,'中文',1+2j)
+            assert cpp.widths(limits)==limits
+            assert cpp.option() is None and cpp.option(n=3)==3
+            for i in range(8):
+                row=list(limits)
+                row[i]+=1 if i%2 else -1
+                with raises(OverflowError): cpp.widths(tuple(row))
+        """)
+        self.assertIn('def echo(x: dict[tuple[int, int], set[int]]) -> dict[tuple[int, int], set[int]]',self.stub.read_text())
+
+        self.h.write_text('#include <unordered_map>\nstd::unordered_map<std::pair<int,int>,int> bad();')
+        self.assertIn('no portable default hash',self.cmd(CLI,'sync',fail=True))
+
+    def test_adaptors_nested_order_and_snapshots(self):
+        self.h.write_text(r"""
+#include <queue>
+#include <stack>
+#include <map>
+#include <string>
+#include <functional>
+using Row = std::pair<int, std::pair<int, int>>;
+using Heap = std::priority_queue<Row>;
+using MinHeap = std::priority_queue<Row, std::vector<Row>, std::greater<Row>>;
+inline std::priority_queue<std::pair<int, std::pair<int, int>>> test() {
+    Heap q;
+    q.push({450, {5,7}});
+    q.push({730, {3,5}});
+    q.push({120, {1,3}});
+    return q;
+}
+inline Heap heap(Heap q) { return q; }
+using PositionsHeap = std::priority_queue<std::pair<int, std::pair<std::pair<int,int>,std::vector<int>>>>;
+inline PositionsHeap ranked(PositionsHeap q) { return q; }
+inline MinHeap minimum(const MinHeap& q) { return q; }
+inline std::map<std::string, std::vector<Heap>> nested(std::map<std::string, std::vector<Heap>> x) { return x; }
+inline std::queue<int> enqueue(std::queue<int> q) { q.push(5); return q; }
+inline std::stack<int> push(std::stack<int> s) { s.push(5); return s; }
+inline int top(std::stack<int> s) { return s.top(); }
+inline int front(std::queue<int> q) { return q.front(); }
+inline std::stack<bool,std::vector<bool>> flags(std::stack<bool,std::vector<bool>> s) {return s;}
+class Board {
+public:
+    Heap items;
+    Board(Heap q) : items(q) {}
+    const Heap& contents() const { return items; }
+    Row pop() { auto v = items.top(); items.pop(); return v; }
+    void replace(Heap q) { items = q; }
+};
+""")
+        self.check("""
+            import unittest
+            raises = unittest.TestCase().assertRaises
+            assert cpp.test()==[(730,(3,5)),(450,(5,7)),(120,(1,3))]
+            a = [(2,(0,3)),(2,(0,5)),(2,(0,3)),(-1,(1,1))]
+            desc = sorted(a,reverse=True)
+            assert cpp.heap([])==[] and cpp.heap(q=iter(a))==desc
+            assert cpp.minimum(a)==sorted(a)
+            rows = [(7,((1,2),[4,5])),(10,((3,4),[])),(7,((1,2),[4,6]))]
+            assert cpp.ranked(rows)==sorted(rows,reverse=True)
+            assert cpp.nested({'x':[a,[]]})=={'x':[desc,[]]}
+            assert cpp.enqueue([4,2])==cpp.push([4,2])==[4,2,5]
+            assert cpp.top([4,2])==2 and cpp.front([4,2])==4
+            assert cpp.flags([True,False])==[True,False]
+            b = cpp.Board(q=a)
+            b.items.clear()
+            assert b.items==b.contents()==b.contents()==desc
+            assert b.pop()==desc[0] and b.items==desc[1:]
+            b.replace(q=[])
+            assert b.items==[]
+            b.items=a
+            with raises(TypeError) as e: b.items=[a[0],(2,(1,'x'))]
+            assert 'priority_queue[1]' in str(e.exception), str(e.exception)
+            assert b.contents()==desc
+            with raises(OverflowError): cpp.heap([(2**50,(0,1))])
+            with raises(TypeError): cpp.nested({'x': [[(3,1)]]})
+        """)
+        self.assertIn('items: list[tuple[int, tuple[int, int]]]', self.stub.read_text())
+        self.h.write_text('#include <map>\n#include <queue>\nstd::map<std::queue<int>,int> bad();')
+        self.assertIn('unhashable Python key', self.cmd(CLI, 'sync', fail=True))
+
+    def test_multi_numeric_and_forward_values(self):
+        self.h.write_text(r"""
+#include "tools/pycpp.hpp"
+#include <map>
+#include <set>
+#include <forward_list>
+#include <bitset>
+#include <valarray>
+#include <complex>
+#include <string>
+using Index = std::multimap<int, std::vector<std::string>>;
+using Pair = std::pair<int,int>;
+inline Index entries(const Index& x) {return x;}
+inline std::multiset<int> bag(std::multiset<int> x) {return x;}
+using Rows = pycpp::unordered_multimap<Pair,int>;
+using Items = pycpp::unordered_multiset<Pair>;
+inline Rows rows(Rows x) {return x;}
+inline Items items(Items x) {return x;}
+inline std::forward_list<std::multiset<int>> chain(std::forward_list<std::multiset<int>> x) {return x;}
+inline std::valarray<double> twice(std::valarray<double> x) {return x * 2.0;}
+inline std::valarray<std::complex<double>> complex_values(std::valarray<std::complex<double>> x) {return x;}
+inline std::vector<std::byte> octets(std::vector<std::byte> x) {return x;}
+inline std::bitset<129> bits(std::bitset<129> n) {return n;}
+inline std::bitset<0> empty_mask(std::bitset<0> n) {return n;}
+""")
+        self.check("""
+            import unittest
+            from collections import Counter
+            raises=unittest.TestCase().assertRaises
+            assert cpp.entries([(2,['z']),(1,['a']),(1,['b'])])==[(1,['a']),(1,['b']),(2,['z'])]
+            assert cpp.entries([])==[] and cpp.bag([3,1,3])==[1,3,3]
+            x=[((1,2),4),((1,2),4),((1,2),7),((2,3),0)]
+            assert Counter(cpp.rows(x))==Counter(x)
+            assert Counter(cpp.items([k for k,v in x]))==Counter(k for k,v in x)
+            assert cpp.chain([[3,1,1],[],[7]])==[[1,1,3],[],[7]]
+            assert cpp.twice([0.5,-2])==[1,-4] and cpp.twice([])==[]
+            assert cpp.complex_values([1j])==[1j]
+            assert cpp.octets([0,1,255])==[0,1,255]
+            assert cpp.empty_mask(0)==0
+            for n in (0,1,2**64+2,2**129-1): assert cpp.bits(n)==n
+            with raises(OverflowError): cpp.octets([256])
+            with raises(OverflowError): cpp.empty_mask(1)
+            with raises(OverflowError): cpp.bits(-1)
+            with raises(OverflowError): cpp.bits(2**129)
+            with raises(TypeError): cpp.bits(0.5)
+            with raises(TypeError): cpp.entries([(3,)])
+        """)
+
+    def test_distinct_variant_shapes(self):
+        self.h.write_text(r"""
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+#include <queue>
+#include <map>
+struct Point { int x=1; };
+using Value = std::variant<int, bool, double, std::string, Point, std::monostate>;
+using Inner = std::variant<std::string, std::pair<int,int>>;
+using Outer = std::variant<Inner, std::priority_queue<int>, std::optional<int>>;
+inline Value echo(Value x) {return x;}
+inline int which(Value x) {return x.index();}
+inline std::vector<Value> values(std::vector<Value> x) {return x;}
+inline Outer nested(Outer x) {return x;}
+inline int select_value(Inner x) {return 1;}
+inline int select_value(double x) {return 2;}
+""")
+        self.check("""
+            import unittest
+            raises=unittest.TestCase().assertRaises
+            a=[1,True,1.5,'hi',cpp.Point(4),None]
+            assert [cpp.which(x) for x in a]==list(range(6))
+            for i,v in enumerate(cpp.values(a)):
+                assert cpp.which(v)==i
+                if i==4: assert v.x==4
+                else: assert v==a[i]
+            assert cpp.nested([2,5])==[5,2]
+            for x in ('s',(4,2),None,123): assert cpp.nested(x)==x
+            assert cpp.select_value('v')==cpp.select_value((2,3))==1
+            assert cpp.select_value(1.5)==2
+            with raises(TypeError): cpp.echo({})
+            with raises(TypeError): cpp.nested([0,None])
+        """)
+        self.assertIn('int | bool | float | str | Point | None',self.stub.read_text())
+        for t in ('int,long', 'std::vector<int>,std::queue<int>', 'std::monostate,std::optional<int>'):
+            self.h.write_text('#include <variant>\n#include <optional>\n#include <vector>\n#include <queue>\n'
+                              f'std::variant<{t}> bad();')
+            self.assertIn('ambiguous std::variant',self.cmd(CLI,'sync',fail=True))
