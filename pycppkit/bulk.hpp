@@ -1,4 +1,5 @@
 // Numeric vector input. Only emitted when a public signature uses std::vector.
+#include <array>
 #include <cstring>
 
 namespace pycpp_detail {
@@ -8,6 +9,88 @@ inline bool loaded_type(PyObject* obj, const char* module, const char* name) {
     auto* mod = PyDict_GetItemString(PyImport_GetModuleDict(), module);
     return mod && PyModule_Check(mod) && PyDict_GetItemString(PyModule_GetDict(mod), name)
            == reinterpret_cast<PyObject*>(Py_TYPE(obj));
+}
+
+// Acquire metadata once, and release even if allocation or validation throws.
+struct InputBuffer {
+    Py_buffer view{};
+    InputBuffer() = default;
+    InputBuffer(const InputBuffer&) = delete;
+    InputBuffer& operator=(const InputBuffer&) = delete;
+    ~InputBuffer() { close(); }
+    void close() { if (view.obj) PyBuffer_Release(&view); }
+
+    bool open(PyObject* obj, int ndim) {
+        if (!PyObject_CheckBuffer(obj)) return false;
+        if (!PyMemoryView_Check(obj) && !PyBytes_CheckExact(obj) && !PyByteArray_CheckExact(obj)
+            && !loaded_type(obj, "array", "array") && !loaded_type(obj, "numpy", "ndarray"))
+            return false;
+        if (PyObject_GetBuffer(obj, &view, PyBUF_FULL_RO) < 0) {
+            PyErr_Clear();
+            return false;
+        }
+        if (view.ndim != ndim || !view.format || !view.shape || view.itemsize <= 0 ||
+            view.len < 0 || (view.len && !view.buf) || !PyBuffer_IsContiguous(&view, 'C'))
+            return false;
+        Py_ssize_t bytes = view.itemsize;
+        for (int i = 0; i < ndim; ++i) {
+            auto n = view.shape[i];
+            if (n < 0 || (n && bytes > PY_SSIZE_T_MAX / n)) return false;
+            bytes *= n;
+        }
+        return bytes == view.len;
+    }
+    const char* format() const { return view.format + (view.format[0] == '@'); }
+};
+
+template<class T> constexpr const char* buffer_format = nullptr;
+template<> inline constexpr const char* buffer_format<signed char> = "b";
+template<> inline constexpr const char* buffer_format<unsigned char> = "B";
+template<> inline constexpr const char* buffer_format<short> = "h";
+template<> inline constexpr const char* buffer_format<unsigned short> = "H";
+template<> inline constexpr const char* buffer_format<int> = "i";
+template<> inline constexpr const char* buffer_format<unsigned int> = "I";
+template<> inline constexpr const char* buffer_format<long> = "l";
+template<> inline constexpr const char* buffer_format<unsigned long> = "L";
+template<> inline constexpr const char* buffer_format<long long> = "q";
+template<> inline constexpr const char* buffer_format<unsigned long long> = "Q";
+template<> inline constexpr const char* buffer_format<float> = "f";
+template<> inline constexpr const char* buffer_format<double> = "d";
+
+template<class T> bool exact_format(const Py_buffer& view) {
+    const char* fmt = view.format + (view.format[0] == '@');
+    return buffer_format<T> && view.itemsize == sizeof(T) && !std::strcmp(fmt, buffer_format<T>);
+}
+
+template<class Row> struct MatrixRow { static constexpr bool supported = false; };
+template<class T, size_t N> struct MatrixRow<std::array<T, N>> {
+    static constexpr bool supported = buffer_format<T> != nullptr;
+    using Scalar = T;
+};
+template<class T> struct MatrixRow<std::vector<T>> : MatrixRow<std::array<T, 0>> {};
+
+template<class Row> bool matrix_buffer(PyObject* obj, std::vector<Row>& values) {
+    using T = typename MatrixRow<Row>::Scalar;
+    InputBuffer buffer;
+    const auto& v = buffer.view;
+    if (!buffer.open(obj, 2) || !exact_format<T>(v)) return false;
+    auto rows = static_cast<size_t>(v.shape[0]);
+    auto cols = static_cast<size_t>(v.shape[1]);
+    if constexpr (is_vector<Row>::value) {
+        values.resize(rows);
+        auto* data = static_cast<const unsigned char*>(v.buf);
+        if (cols) for (auto& row : values) {
+            row.resize(cols);
+            std::memcpy(row.data(), data, cols * sizeof(T));
+            data += cols * sizeof(T);
+        }
+    } else {
+        if (cols != std::tuple_size_v<Row>) type_error("wrong length for std::array");
+        if (cols && sizeof(Row) != cols * sizeof(T)) return false;
+        values.resize(rows);
+        if (v.len) std::memcpy(values.data(), v.buf, v.len);
+    }
+    return true;
 }
 
 template<class T, class S>
@@ -40,24 +123,13 @@ bool copy_numbers(std::vector<T>& values, const Py_buffer& view) {
 }
 
 template<class T> bool numeric_buffer(PyObject* obj, std::vector<T>& values) {
-    if (!PyObject_CheckBuffer(obj)) return false;
-    if (!PyMemoryView_Check(obj) && !PyBytes_CheckExact(obj) && !PyByteArray_CheckExact(obj)
-        && !loaded_type(obj, "array", "array")) {
-        // PyLong_AsUnsignedLongLong rejects NumPy scalars, even positive ones.
-        if (std::is_unsigned_v<T> || !loaded_type(obj, "numpy", "ndarray")) return false;
-    }
-    Py_buffer view{};
-    if (PyObject_GetBuffer(obj, &view, PyBUF_FULL_RO) < 0) {
-        PyErr_Clear();
-        return false;
-    }
-    struct Release {
-        Py_buffer* view;
-        ~Release() { PyBuffer_Release(view); }
-    } release{&view};
-    if (view.ndim != 1 || !PyBuffer_IsContiguous(&view, 'C') || !view.format) return false;
-    const char* fmt = view.format;
-    if (*fmt == '@') ++fmt;
+    InputBuffer buffer;
+    if (!buffer.open(obj, 1)) return false;
+    // The Python fallback rejects unsigned destinations for NumPy scalars.
+    if constexpr (std::is_unsigned_v<T>)
+        if (loaded_type(obj, "numpy", "ndarray")) return false;
+    const auto& view = buffer.view;
+    const char* fmt = buffer.format();
     if (!*fmt || fmt[1]) return false;
     if constexpr (std::is_floating_point_v<T>) {
         if (*fmt == 'f') return copy_numbers<T, float>(values, view);
@@ -133,6 +205,18 @@ template<class V> V read_vector(PyObject* obj) {
         }
     }
 #endif
+    if constexpr (std::is_same_v<V, std::vector<T>> && MatrixRow<T>::supported) {
+        V values;
+        if (matrix_buffer(obj, values)) return values;
+    } else if constexpr (!std::is_arithmetic_v<T> && buffer_format<T> != nullptr &&
+                         std::is_same_v<V, std::vector<T>>) {
+        InputBuffer buffer;
+        if (buffer.open(obj, 1) && exact_format<T>(buffer.view)) {
+            V values(static_cast<size_t>(buffer.view.shape[0]));
+            if (buffer.view.len) std::memcpy(values.data(), buffer.view.buf, buffer.view.len);
+            return values;
+        }
+    }
     // Exact tuples are already immutable. Materialize other iterables once.
     PyObject* seq = PySequence_Tuple(obj);
     if (!seq) throw PythonError{};

@@ -1,0 +1,15 @@
+main
+PATH_MAX
+uint32_t
+size_t
+_NSGetExecutablePath
+realpath
+fputs
+stderr
+strlen
+strcmp
+strcpy
+calloc
+execv
+perror
+free

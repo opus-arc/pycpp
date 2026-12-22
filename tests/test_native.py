@@ -33,6 +33,163 @@ class Native(unittest.TestCase):
         self.cmd(sys.executable, '-X', 'dev', '-c', 'import cpp, sys\n' + textwrap.dedent(code))
         ast.parse(self.stub.read_text())
 
+    def test_numeric_dictionaries(self):
+        self.h.write_text("""
+#include "tools/pycpp.hpp"
+#include <map>
+#include <optional>
+#include <cstddef>
+using std::map;
+using std::tuple;
+using std::vector;
+using std::size_t;
+template<class T> using Rows = map<tuple<int, int>, vector<T>>;
+using Counts = map<int, int>;
+using Bins = pycpp::dict<tuple<int, int>, vector<int>>;
+using Nested = vector<map<int, Rows<std::optional<double>>>>;
+inline Counts counts(Counts x) { return x; }
+inline Rows<int> positions(const Rows<int>& x) { return x; }
+inline Bins bins(Bins x) { return x; }
+inline Nested nest(Nested x) { return x; }
+inline float single(float x) { return x; }
+inline double precise(double x) { return x; }
+inline size_t width(size_t x) { return x; }
+struct Table {
+    Rows<float> weights;
+    Counts data;
+    const Counts& totals() const { return data; }
+};
+""")
+        self.check("""
+            import ctypes, math, unittest
+            d = {1: -3, 2: 9}
+            rows = {(1, -2): [3, 7, 1], (2, 0): []}
+            assert cpp.counts(d) == d and cpp.counts({}) == {}
+            assert cpp.positions(rows) == cpp.bins(rows) == rows
+            nested = [{7: {(1, 0): [0.5, None, -2.75]}}, {}]
+            assert cpp.nest(nested) == nested and cpp.width(2**62) == 2**62
+            x = 1.234567890123
+            assert cpp.single(x) == ctypes.c_float(x).value and cpp.precise(x) == x
+            t = cpp.Table(weights={(3, 9): [x, -0., math.inf]}, data=d)
+            assert t.weights[3, 9] == [ctypes.c_float(x).value, -0., math.inf]
+            assert math.copysign(1, t.weights[3, 9][1]) == -1
+            d.clear()
+            assert t.totals() == {1: -3, 2: 9}
+            raises = unittest.TestCase().assertRaises
+            with raises(TypeError): cpp.positions({(1,): [5]})
+            with raises(OverflowError): cpp.bins({(2, 3): [2**62]})
+        """)
+        stub = self.stub.read_text()
+        self.assertIn("dict[tuple[int, int], list[int]]", stub)
+        self.assertIn("dict[int, int]", stub)
+        self.assertIn("precise(x: float) -> float", stub)
+        self.assertIn("single(x: float) -> float", stub)
+
+    def test_matrix_and_span(self):
+        self.h.write_text("""
+#include "tools/pycpp.hpp"
+#include <complex>
+#include <numeric>
+#include <span>
+using namespace std;
+using Points = pycpp::Matrix<float, 3>;
+inline Points points(Points x) { return x; }
+inline vector<vector<double>> grid(vector<vector<double>> x) { return x; }
+inline vector<complex<double>> fft(vector<complex<double>> x) { return x; }
+inline vector<array<complex<float>, 2>> bands(vector<array<complex<float>, 2>> x) { return x; }
+inline double dot(span<const double> a, span<const double> b) {
+    if (a.size() != b.size()) throw invalid_argument("size");
+    return inner_product(a.begin(), a.end(), b.begin(), 0.);
+}
+inline uintptr_t address(span<const double> x) { return reinterpret_cast<uintptr_t>(x.data()); }
+class Model {
+public:
+    int sum(span<const int, 2> x) const { return x[0] + x[1]; }
+};
+""")
+        self.check("""
+            import array, struct, unittest
+            raises = unittest.TestCase().assertRaises
+            buf = array.array('d', [2., 4., 6.])
+            assert cpp.address(buf) == buf.buffer_info()[0]
+            assert cpp.dot(buf, [1., -1., 2.]) == 10.
+            assert cpp.dot(memoryview(buf)[::2], (1, 3)) == 20.
+            unaligned = memoryview(b'!' + buf.tobytes())[1:].cast('d')
+            assert cpp.dot(unaligned, buf) == 56.
+            with raises(ValueError): cpp.dot(buf, [])
+            buf.append(7.)
+            assert cpp.dot([], []) == 0
+            m = cpp.Model()
+            assert m.sum(x=[3,4]) == 7
+            ints = array.array('i', [1])
+            with raises(ValueError): m.sum(ints)
+            ints.append(2)
+            assert m.sum(ints) == 3
+            with raises(OverflowError): m.sum([1, 2**50])
+            raw = array.array('f', range(6))
+            mat = memoryview(raw).cast('B').cast('f', shape=(2, 3))
+            assert cpp.points(mat) == [(0, 1, 2), (3, 4, 5)]
+            assert cpp.points([[1., 2., 3.]]) == [(1., 2., 3.)]
+            with raises(TypeError): cpp.points(memoryview(raw).cast('B').cast('f', shape=(3, 2)))
+            mat.release()
+            raw.append(6.)
+            assert cpp.grid([[3], [], [1, 2]]) == [[3.], [], [1., 2.]]
+            assert cpp.fft([1j, 2-3j]) == [1j, 2-3j]
+            try:
+                import numpy as np
+            except ImportError:
+                pass
+            else:
+                x = np.arange(12, dtype=np.float64)
+                assert cpp.address(x) == x.ctypes.data
+                assert cpp.dot(x, x) == 506.
+                for v in (x.reshape(4, 3), x.reshape(4, 3)[:, ::-1], x.astype('>f8').reshape(4, 3)):
+                    assert cpp.grid(v) == v.tolist()
+                    assert cpp.points(v.astype('f')) == list(map(tuple, v))
+                assert cpp.grid(np.empty((3,0))) == [[], [], []]
+                assert cpp.grid(np.empty((0,3))) == []
+                z = np.array([2+4j, 1-1j], dtype=np.complex128)
+                assert cpp.fft(z) == z.tolist()
+                assert cpp.bands(z.astype('F').reshape(1, 2)) == [tuple(z)]
+        """)
+        for decl in ('std::span<int> x', 'std::span<const int> output()',
+                     'struct Bad { Bad(std::span<const int> x); }'):
+            self.h.write_text('#include <span>\n' + (('void input('+decl+')') if decl.endswith(' x') else decl) + ';')
+            self.assertIn('span<const T>', self.cmd(CLI, 'sync', fail=True))
+
+    def test_time_and_text(self):
+        self.h.write_text("""
+#include <chrono>
+#include <vector>
+#include <filesystem>
+#include <string>
+#include <map>
+namespace tm_units = std::chrono;
+using Moments = std::vector<tm_units::time_point<tm_units::system_clock, tm_units::nanoseconds>>;
+using Deltas = std::map<int, tm_units::duration<double, std::milli>>;
+inline Moments times(Moments x) { return x; }
+inline Deltas durations(Deltas x) { return x; }
+inline tm_units::milliseconds ms(tm_units::milliseconds x) { return x; }
+inline std::wstring wide(std::wstring x) { return x; }
+inline std::u16string utf16(std::u16string x) { return x; }
+inline std::u32string utf32(std::u32string x) { return x; }
+inline std::u8string utf8(std::u8string x) { return x; }
+inline std::vector<std::filesystem::path> paths(std::vector<std::filesystem::path> x) { return x; }
+""")
+        self.check("""
+            from pathlib import Path
+            import unittest
+            ticks = [-1, 0, 1701234567890123456]
+            assert cpp.times(ticks) == ticks and cpp.ms(-5) == -5
+            assert cpp.durations({3: 0.125}) == {3: 0.125}
+            with unittest.TestCase().assertRaises(OverflowError): cpp.ms(2**66)
+            for s in ('', chr(0xfeff) + '汉字𝄞' + chr(0) + '🎹'):
+                for fn in (cpp.wide, cpp.utf8, cpp.utf16, cpp.utf32):
+                    assert fn(s) == s
+            assert cpp.paths([Path('音符/测试'), 'x']) == ['音符/测试', 'x']
+            with unittest.TestCase().assertRaises(ValueError): cpp.paths(['a' + chr(0) + 'b'])
+        """)
+
     def test_bulk_conversion(self):
         self.h.write_text("""
 #include "tools/pycpp.hpp"

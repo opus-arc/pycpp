@@ -16,7 +16,7 @@ from .project import (ENTRY, PUBLIC_ENTRY, INNER_ENTRY, BRIDGE, BRIDGE_FILES, bi
 from .runtime import digest, outputs, prepare, tools_dir
 from .locations import destination, forget, import_hint, initialization, list_packages, locate, move, project_root, remember
 
-VERSION = '1.5.0'
+VERSION = '1.6.0'
 
 
 def output(*cmd):
@@ -58,7 +58,8 @@ def init(root, pkg, opts, bridge=False):
     output(py, '-I', '-c', 'import sys; assert sys.version_info >= (3, 9), "Python 3.9+ required"')
     generator = hashlib.sha256((std + clang + sdk + output(clang, '--version')).encode())
     for file in ('generate.py', 'native.py', 'native.hpp', 'bulk.hpp', 'references.hpp',
-                 'members.hpp', 'containers.hpp', 'adaptors.hpp', 'values.hpp', 'pycpp.hpp'):
+                 'members.hpp', 'containers.hpp', 'adaptors.hpp', 'values.hpp', 'science.hpp',
+                 'text.hpp', 'span.hpp', 'pycpp.hpp'):
         generator.update(Path(__file__).with_name(file).read_bytes())
     version = generator.hexdigest()
     prefix = tool_prefix()

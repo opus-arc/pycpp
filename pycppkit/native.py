@@ -36,6 +36,8 @@ def identifier(c):
 
 # Keep the Python shape and key restrictions together. The same classification
 # also decides whether the optional container conversions must be emitted.
+WIDE_STRINGS = {'wstring', 'u8string', 'u16string', 'u32string'}
+FLOATS = {'float', 'double', 'long double'}
 EXTRA_SEQUENCES = {'forward_list', 'queue', 'priority_queue', 'stack', 'valarray',
                    'multiset', 'unordered_multiset'}
 SEQUENCES = {'vector', 'list', 'deque'} | EXTRA_SEQUENCES
@@ -73,6 +75,22 @@ def value_type(t, c, *, key=False, nested=False):
     def part(i, hashable=key):
         return value_type(t.get_template_argument_type(i), c, key=hashable, nested=True)[1]
 
+    if family in WIDE_STRINGS or name == 'std::filesystem::path':
+        return name, 'str'
+    if tag == 'std::chrono::duration':
+        rep = t.get_template_argument_type(0).get_canonical().spelling
+        if rep not in INTEGERS | FLOATS:
+            reject(c, 'use a numeric duration representation')
+        return name, SCALARS[rep]
+    if tag == 'std::chrono::time_point':
+        return name, part(1)
+    if family == 'span':
+        value = t.get_template_argument_type(0)
+        base = value.get_canonical().spelling.removeprefix('const ')
+        if (nested or c.kind != K.PARM_DECL or c.semantic_parent.kind == K.CONSTRUCTOR
+                or not value.is_const_qualified() or base not in INTEGERS | {'float', 'double'}):
+            reject(c, 'use std::span<const T> for a numeric function input or std::vector<T> for owned data')
+        return name, f'list[{SCALARS[base]}] | memoryview'
     if name == 'std::monostate':
         return name, 'None'
     if family == 'variant':
@@ -130,6 +148,8 @@ def output(t, expr):
 
 
 def argument(kind, item):
+    if kind.startswith('std::span<'):
+        return f'detail::SpanInput<{kind}>({item}).get()'
     convert = 'integer' if kind in INTEGERS else 'from'
     return f'detail::{convert}<{kind}>({item})'
 
@@ -355,7 +375,7 @@ def matches_hint(hint, item):
     check = {'int':'PyLong_Check', 'str':'PyUnicode_Check', 'float':'PyFloat_Check',
              'bool':'PyBool_Check', 'list':'PyList_Check', '_List':'PyList_Check',
              'dict':'PyDict_Check', 'tuple':'PyTuple_Check', 'set':'PyAnySet_Check',
-             'complex':'PyComplex_Check'}.get(base)
+             'memoryview':'PyObject_CheckBuffer', 'complex':'PyComplex_Check'}.get(base)
     if base in VALUES:
         return f'(reinterpret_cast<PyObject*>(Py_TYPE({item})) == detail::ValueScope::type({VALUES[base][0]}))'
     if check:
@@ -393,6 +413,14 @@ def invocation(m, items, owner, constructor):
     for i, ((_, kind, _), d, item) in enumerate(zip(m.args, m.defaults, items)):
         if isinstance(kind, Lookup):
             params.append(f'{kind.cpp}::resolve(self, {item})')
+            continue
+        if kind.startswith('std::span<'):
+            # Keep the buffer export (or converted storage) through the call,
+            # including all conversions before checking borrowed node keys.
+            if d:
+                reject(m.source, 'span inputs require an explicit argument')
+            prefix.append(f'detail::SpanInput<{kind}> input{i}({item});')
+            params.append(f'input{i}.get()')
             continue
         value = argument(kind, item)
         if d:
@@ -950,10 +978,23 @@ def emit(classes, functions, refs, members):
     methods.append('{nullptr, nullptr, 0, nullptr}')
     support = Path(__file__).with_suffix('.hpp').read_text()
     families = set(re.findall(r'\bstd::(\w+)', ' '.join(used)))
-    if 'vector' in families:
+    if families & {'vector', 'span'}:
         support += Path(__file__).with_name('bulk.hpp').read_text()
-    if VALUES or families & (EXTENDED | ADAPTORS):
+    if VALUES or families & (EXTENDED | ADAPTORS | WIDE_STRINGS | {'filesystem'}):
         support += Path(__file__).with_name('containers.hpp').read_text()
+    if 'complex' in families and 'vector' in families:
+        support += '''
+namespace pycpp_detail {
+template<> inline constexpr const char* buffer_format<std::complex<float>> = "Zf";
+template<> inline constexpr const char* buffer_format<std::complex<double>> = "Zd";
+}
+'''
+    if 'span' in families:
+        support += Path(__file__).with_name('span.hpp').read_text()
+    if 'chrono' in families:
+        support += Path(__file__).with_name('science.hpp').read_text()
+    if families & (WIDE_STRINGS | {'filesystem'}):
+        support += Path(__file__).with_name('text.hpp').read_text()
     if families & ADAPTORS:
         support += Path(__file__).with_name('adaptors.hpp').read_text()
     size, hooks = '0', ''

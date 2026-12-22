@@ -143,6 +143,67 @@ for unordered containers when the standard library has none for the key type.
 Nested `optional<optional<T>>` would lose the distinction between null states and
 is rejected. Duplicate keys or set elements after conversion raise an error.
 
+### Numeric tables and buffers
+
+Use a standard map for sorted iteration, or `pycpp::dict` for a hash table with
+a built-in hash for tuple, pair and array keys. Both produce ordinary Python
+dictionaries. You can use `using std::map;` or a concrete instantiation of a
+template alias in a public header. Include the generated support header for
+the `pycpp::` aliases. In classic packages its path is `tools/pycpp.hpp`.
+
+```cpp
+#include "_pycpp/pycpp.hpp"
+#include <map>
+#include <numeric>
+#include <span>
+
+using std::map;
+using std::tuple;
+using std::vector;
+using Positions = pycpp::dict<tuple<int, int>, vector<int>>;
+
+inline map<int, int> counts(map<int, int> data) { return data; }
+inline Positions index_pairs(Positions data) { return data; }
+inline vector<map<int, vector<double>>> weights(vector<map<int, vector<double>>> data) {
+    return data;
+}
+inline pycpp::Matrix<float, 3> points(pycpp::Matrix<float, 3> xyz) { return xyz; }
+inline double total(std::span<const double> data) {
+    return std::accumulate(data.begin(), data.end(), 0.0);
+}
+```
+
+```python
+from array import array
+import example
+
+assert example.counts({4: 3}) == {4: 3}
+assert example.index_pairs({(2, 4): [0, 3]}) == {(2, 4): [0, 3]}
+assert example.weights([{5: [0.125]}]) == [{5: [0.125]}]
+assert example.points([[1, 2, 3]]) == [(1.0, 2.0, 3.0)]
+assert example.total(array('d', [1.25, 2.5])) == 3.75
+```
+
+- `float` uses single precision in C++. `double` retains Python float precision.
+  Both convert back to Python `float`. A fixed row has a checked width. Each row
+  of a returned matrix is a tuple. Use `vector<vector<T>>` for ragged rows.
+- A matching C-contiguous, native-endian two-dimensional buffer can populate
+  `vector<array<T, N>>` in one copy and `vector<vector<T>>` in row copies.
+  Matching complex64 and complex128 NumPy buffers work for float and double
+  complex vectors. NumPy stays optional.
+- C++20 `std::span<const T>` and `std::span<const T, N>` take numeric inputs.
+  A matching, aligned, contiguous one-dimensional buffer is borrowed for the
+  call. Other inputs, including ordinary lists, use checked vector conversion.
+  Never retain the span or its pointers. Keep the backing storage unchanged
+  during the call. Use owned vectors for fields, constructor arguments and results.
+  C++17 supports the owning forms.
+- `std::chrono::duration<Rep, Period>` maps to an integer or float count in
+  its declared unit. A `time_point` uses the duration count relative to its
+  clock's epoch. Integer nanoseconds stay exact. No clock conversion occurs.
+- `std::wstring`, `std::u16string`, `std::u32string` and C++20 `std::u8string`
+  map to `str` using strict Unicode conversion. `std::filesystem::path` accepts
+  Python filesystem paths, including `pathlib.Path`, and returns `str`.
+
 ### Queues and repeated keys
 
 ```cpp

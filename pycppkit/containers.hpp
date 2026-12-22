@@ -22,10 +22,19 @@ struct Owned {
     PyObject* release() noexcept { return std::exchange(p, nullptr); }
 };
 
+template<class C> void reserve_entries(C&, size_t) {}
+template<class... A> void reserve_entries(std::unordered_map<A...>& values, size_t n) {
+    values.reserve(n);
+}
+template<class... A> void reserve_entries(std::unordered_set<A...>& values, size_t n) {
+    values.reserve(n);
+}
+
 template<class Map> struct Mapping {
     static Map read(PyObject* obj) {
         if (!PyDict_Check(obj)) type_error("expected dict");
         Map result;
+        reserve_entries(result, PyDict_Size(obj));
         Py_ssize_t index = 0;
         auto add = [&](PyObject* k, PyObject* v) {
             auto key = element<typename Map::key_type>(k, "map key", index);
@@ -84,6 +93,7 @@ template<class C, bool Set> struct Collection {
     static C read(PyObject* obj) {
         Owned items(PySequence_Tuple(obj));
         C result;
+        reserve_entries(result, PyTuple_GET_SIZE(items.p));
         for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(items.p); ++i) {
             auto value = element<typename C::value_type>(PyTuple_GET_ITEM(items.p, i), Set ? "set" : "sequence", i);
             if constexpr (Set) {

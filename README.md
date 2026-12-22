@@ -12,6 +12,11 @@ pycpp init example
 
 Use a trusted project with your usual Python environment active. PyCpp uses a private Homebrew environment for generation. It does not install Python dependencies into your project. The first init installs the PyCharm integration for your account. Restart PyCharm once if it is already running. If you use a custom location, set `PYCPP_PYCHARM` to the path of PyCharm.app and optionally `PYCPP_PLUGINS` to the IDE plugins directory. Use `pycpp init --no-ide` for terminal-only development.
 
+See [numeric tables and buffers](NATIVE.md#numeric-tables-and-buffers) for
+nested dictionaries, fixed-width matrices, complex arrays and read-only
+C++20 spans. Existing projects can refresh generated files with
+`pycpp init example` or `pycpp init` for the classic layout.
+
 ## Named packages
 
 Run `pycpp init example` to create the Python package `example`. Edit the
@@ -335,3 +340,26 @@ Use `pycpp disable example` to pause and `pycpp init example` to resume. For a c
 - Homebrew supplies CMake, Ninja, a private Python 3.14 tool environment and [LSP4IJ](https://github.com/redhat-developer/lsp4ij) 0.30.2. Apple libclang provides the declarations for both Python stubs and CPython bindings. The [pybind11](https://github.com/pybind/pybind11) headers remain available for existing builds. Generated bindings use the Python C API directly. Each dependency has its own license.
 - With PyCpp installed, run `python -m unittest discover -s tests -v` for temporary-project tests. Set `PYCPP_BIN` to test another installed launcher.
 - To uninstall, clear any development projects you want to dismantle, run `brew uninstall pycpp`, and remove PyCpp for PyCharm in the IDE Plugins page. Keep LSP4IJ if you use it elsewhere.
+
+
+## Producing the macOS release
+
+The Homebrew formula installs the signed arm64 CLI bundle and a private Python
+environment. The bundle contains the launcher, generator, C++ support headers
+and IDE sources. Locally generated project extensions belong to each project.
+They are outside the release signature.
+
+On a release Mac, install `cpp-amalgamate`, `cppobf`, Xcode and Python 3.11+
+and make a Developer ID Application identity available in Keychain. Select
+**PyCpp: Produce** in Zed or run the same task from the repository root.
+
+```sh
+./.zed/scripts/produce.sh
+```
+
+Set `PYCPP_SIGN_IDENTITY` if several identities are present. Use
+`PYCPP_TEAM_ID` to require a specific team and `PYCPP_NOTARY_PROFILE` to
+submit the exact ZIP with a stored notarytool profile. Produce verifies
+the signed bundle again after extraction and writes the archive and SHA-256
+under `build/`. Only tracked package files are included. Sign and verify
+before publishing a new archive and updating the tap.

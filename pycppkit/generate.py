@@ -124,7 +124,8 @@ def generate(pkg):
     overloads = {}
     for c in declarations:
         # Clang already resolves aliases in every parameter and result type.
-        if c.kind in (K.TYPE_ALIAS_DECL, K.TYPEDEF_DECL):
+        if c.kind in (K.TYPE_ALIAS_DECL, K.TYPE_ALIAS_TEMPLATE_DECL, K.TYPEDEF_DECL,
+                      K.USING_DECLARATION, K.USING_DIRECTIVE, K.NAMESPACE_ALIAS):
             continue
         if c.spelling in names and not (c.kind == K.FUNCTION_DECL and c.spelling in overloads):
             fail(c.location, f'overload or duplicate {c.spelling!r}, use distinct names')
