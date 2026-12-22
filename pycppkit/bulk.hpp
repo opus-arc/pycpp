@@ -20,7 +20,7 @@ struct InputBuffer {
     ~InputBuffer() { close(); }
     void close() { if (view.obj) PyBuffer_Release(&view); }
 
-    bool open(PyObject* obj, int ndim) {
+    bool open(PyObject* obj, int ndim, bool numpy_strides = false) {
         if (!PyObject_CheckBuffer(obj)) return false;
         if (!PyMemoryView_Check(obj) && !PyBytes_CheckExact(obj) && !PyByteArray_CheckExact(obj)
             && !loaded_type(obj, "array", "array") && !loaded_type(obj, "numpy", "ndarray"))
@@ -29,14 +29,26 @@ struct InputBuffer {
             PyErr_Clear();
             return false;
         }
-        if (view.ndim != ndim || !view.format || !view.shape || view.itemsize <= 0 ||
-            view.len < 0 || (view.len && !view.buf) || !PyBuffer_IsContiguous(&view, 'C'))
+        if (view.ndim != ndim || !view.format || !view.shape || !view.strides || view.suboffsets ||
+            view.itemsize <= 0 || view.len < 0 || (view.len && !view.buf))
             return false;
+        // Non-contiguous memoryviews and custom exporters can have different
+        // iteration semantics. Only bypass Python iteration for real ndarrays.
+        if (!PyBuffer_IsContiguous(&view, 'C') &&
+            !(numpy_strides && loaded_type(obj, "numpy", "ndarray"))) return false;
         Py_ssize_t bytes = view.itemsize;
+        Py_ssize_t span = bytes;
         for (int i = 0; i < ndim; ++i) {
             auto n = view.shape[i];
             if (n < 0 || (n && bytes > PY_SSIZE_T_MAX / n)) return false;
             bytes *= n;
+            if (n > 1) {
+                auto step = view.strides[i];
+                if (step == PY_SSIZE_T_MIN) return false;
+                if (step < 0) step = -step;
+                if (step > (PY_SSIZE_T_MAX - span) / (n - 1)) return false;
+                span += step * (n - 1);
+            }
         }
         return bytes == view.len;
     }
@@ -59,7 +71,11 @@ template<> inline constexpr const char* buffer_format<double> = "d";
 
 template<class T> bool exact_format(const Py_buffer& view) {
     const char* fmt = view.format + (view.format[0] == '@');
-    return buffer_format<T> && view.itemsize == sizeof(T) && !std::strcmp(fmt, buffer_format<T>);
+    if (view.itemsize != sizeof(T)) return false;
+    // On LP64, NumPy reports int64 as long while Apple int64_t is long long.
+    if constexpr (sizeof(T) == 8 && std::is_integral_v<T> && std::is_signed_v<T>)
+        return (*fmt == 'l' || *fmt == 'q') && !fmt[1];
+    return buffer_format<T> && !std::strcmp(fmt, buffer_format<T>);
 }
 
 template<class Row> struct MatrixRow { static constexpr bool supported = false; };
@@ -69,26 +85,49 @@ template<class T, size_t N> struct MatrixRow<std::array<T, N>> {
 };
 template<class T> struct MatrixRow<std::vector<T>> : MatrixRow<std::array<T, 0>> {};
 
+// Copy a typed row once. Use byte loads for misaligned or strided sources.
+template<class T>
+void copy_row(T* out, const unsigned char* src, size_t n, Py_ssize_t step) {
+    if (step == sizeof(T)) std::memcpy(out, src, n * sizeof(T));
+    else for (Py_ssize_t i = 0; i < static_cast<Py_ssize_t>(n); ++i)
+        std::memcpy(out + i, src + i * step, sizeof(T));
+}
+template<class T>
+void copy_row(std::vector<T>& out, const unsigned char* src, size_t n, Py_ssize_t step) {
+    if (step == sizeof(T) && reinterpret_cast<std::uintptr_t>(src) % alignof(T) == 0) {
+        auto first = reinterpret_cast<const T*>(src);
+        out.assign(first, first + n);
+    } else {
+        out.resize(n);
+        copy_row(out.data(), src, n, step);
+    }
+}
+
 template<class Row> bool matrix_buffer(PyObject* obj, std::vector<Row>& values) {
     using T = typename MatrixRow<Row>::Scalar;
     InputBuffer buffer;
     const auto& v = buffer.view;
-    if (!buffer.open(obj, 2) || !exact_format<T>(v)) return false;
+    if (!buffer.open(obj, 2, true) || !exact_format<T>(v)) return false;
     auto rows = static_cast<size_t>(v.shape[0]);
     auto cols = static_cast<size_t>(v.shape[1]);
-    if constexpr (is_vector<Row>::value) {
-        values.resize(rows);
-        auto* data = static_cast<const unsigned char*>(v.buf);
-        if (cols) for (auto& row : values) {
-            row.resize(cols);
-            std::memcpy(row.data(), data, cols * sizeof(T));
-            data += cols * sizeof(T);
-        }
-    } else {
+    if constexpr (!is_vector<Row>::value) {
         if (cols != std::tuple_size_v<Row>) type_error("wrong length for std::array");
         if (cols && sizeof(Row) != cols * sizeof(T)) return false;
-        values.resize(rows);
-        if (v.len) std::memcpy(values.data(), v.buf, v.len);
+        if (PyBuffer_IsContiguous(&v, 'C')) {
+            values.resize(rows);
+            if (v.len) std::memcpy(values.data(), v.buf, v.len);
+            return true;
+        }
+    }
+    // Preserve the scalar converter's rejection of NumPy unsigned destinations.
+    if constexpr (std::is_unsigned_v<T>)
+        if (!PyBuffer_IsContiguous(&v, 'C')) return false;
+    values.resize(rows);
+    auto* data = static_cast<const unsigned char*>(v.buf);
+    if (cols) for (Py_ssize_t i = 0; i < v.shape[0]; ++i) {
+        auto* row = data + i * v.strides[0];
+        if constexpr (is_vector<Row>::value) copy_row(values[i], row, cols, v.strides[1]);
+        else copy_row(values[i].data(), row, cols, v.strides[1]);
     }
     return true;
 }
@@ -98,15 +137,17 @@ bool copy_numbers(std::vector<T>& values, const Py_buffer& view) {
     if (view.itemsize != sizeof(S) || view.len < 0 || view.len % sizeof(S)) return false;
     auto n = static_cast<size_t>(view.len) / sizeof(S);
     if (!n) return true;
-    values.resize(n);
-    if constexpr (std::is_same_v<T, S>) {
-        std::memcpy(values.data(), view.buf, view.len);
+    auto* src = static_cast<const unsigned char*>(view.buf);
+    if constexpr (std::is_same_v<T, S> ||
+                  (std::is_integral_v<T> && std::is_integral_v<S> &&
+                   sizeof(T) == sizeof(S) && std::is_signed_v<T> == std::is_signed_v<S>)) {
+        copy_row(values, src, n, view.strides[0]);
     } else {
-        auto* src = static_cast<const unsigned char*>(view.buf);
-        for (size_t i = 0; i < n; ++i) {
+        values.resize(n);
+        for (Py_ssize_t i = 0; i < view.shape[0]; ++i) {
             S value;
             // A contiguous buffer need not be aligned or contain live C++ objects.
-            std::memcpy(&value, src + i * sizeof(S), sizeof(S));
+            std::memcpy(&value, src + i * view.strides[0], sizeof(S));
             // Defer range errors to the regular converter, including its exception type.
             if constexpr (std::is_integral_v<T>) {
                 using Src = std::numeric_limits<S>;
@@ -124,7 +165,7 @@ bool copy_numbers(std::vector<T>& values, const Py_buffer& view) {
 
 template<class T> bool numeric_buffer(PyObject* obj, std::vector<T>& values) {
     InputBuffer buffer;
-    if (!buffer.open(obj, 1)) return false;
+    if (!buffer.open(obj, 1, true)) return false;
     // The Python fallback rejects unsigned destinations for NumPy scalars.
     if constexpr (std::is_unsigned_v<T>)
         if (loaded_type(obj, "numpy", "ndarray")) return false;

@@ -205,6 +205,109 @@ assert example.total(array('d', [1.25, 2.5])) == 3.75
   map to `str` using strict Unicode conversion. `std::filesystem::path` accepts
   Python filesystem paths, including `pathlib.Path`, and returns `str`.
 
+### Training tensors
+
+Choose the ownership rule in the C++ signature. Existing vector and map
+bindings still produce Python lists and dictionaries. The tensor interfaces
+work with C++17 and C++20. They require the generated support header.
+
+| C++ declaration | Python boundary | Typical use |
+|---|---|---|
+| `pycpp::TensorView<const int64_t, 2>` | Borrow a typed buffer for one call | Token IDs, batch × time |
+| `pycpp::TensorView<const float, 4>` | Borrow strided data, including transposes | Attention, batch × heads × time × width |
+| `pycpp::TensorView<float, 2>` | Borrow writable, non-overlapping elements | Parameters and AdamW moments |
+| `pycpp::Tensor<float, 3>` argument | Copy into owned C-order storage | Input retained by a C++ model |
+| `pycpp::Tensor<float, 3>` result | Move the allocation into a Python memoryview | Activations, predictions or gradients |
+
+```cpp
+// Named package. For the classic layout include "tools/pycpp.hpp".
+#include "_pycpp/pycpp.hpp"
+
+inline void scale(pycpp::TensorView<float, 2> x, float gain) {
+    pycpp::gil_scoped_release release;
+    for (size_t i = 0; i < x.shape()[0]; ++i)
+        for (size_t j = 0; j < x.shape()[1]; ++j)
+            x(i,j) *= gain;
+}
+
+inline pycpp::Tensor<float, 2> transpose(pycpp::TensorView<const float, 2> x) {
+    pycpp::Tensor<float, 2> y({x.shape()[1], x.shape()[0]});
+    for (size_t i = 0; i < x.shape()[0]; ++i)
+        for (size_t j = 0; j < x.shape()[1]; ++j)
+            y(j,i) = x(i,j);
+    return y;
+}
+```
+
+```python
+import example
+import numpy as np
+
+x = np.arange(12, dtype=np.float32).reshape(3, 4)
+example.scale(x[:, ::2], 0.5)      # Updates x in place.
+view = example.transpose(x[::-1])
+y = np.asarray(view)               # Shares the returned C++ allocation.
+np.testing.assert_array_equal(y, x[::-1].T)
+```
+
+**Inputs.** PyCpp pins a [Python buffer](https://docs.python.org/3/c-api/buffer.html)
+until the call finishes. Pass a NumPy array, an array.array, a typed
+memoryview or another direct exporter. For a dense CPU PyTorch tensor without
+autograd, PyCpp uses [Tensor.numpy()](https://docs.pytorch.org/docs/stable/generated/torch.Tensor.numpy.html)
+with its default sharing behavior. This path requires NumPy. No device copy,
+implicit detach or dtype cast is performed. Keep using vectors for Python lists.
+
+- Match the rank and native dtype exactly. Supported elements include signed
+  and unsigned 8/16/32/64-bit integers, `pycpp::float16_t`, float, double and
+  complex float and double. Rank zero represents a scalar.
+- Use `TensorView<const bool, N>` for boolean masks and uint8_t for owned
+  masks. Boolean view indexing treats every nonzero byte as true. Its
+  `data()` exposes the underlying unsigned bytes.
+  On Apple Silicon, `TensorView<const pycpp::bfloat16_t, N>` and its
+  writable form accept CPU PyTorch BF16 tensors. Convert BF16 results to
+  float in C++ when returning owned storage.
+- Strides are in elements. Read-only inputs can use negative or zero strides.
+  Writable views require a layout PyCpp can prove has no internal overlap.
+  Separate mutable arguments must have disjoint storage unless the kernel
+  explicitly handles aliasing. Misaligned storage and fractional element
+  strides are rejected.
+- Check `is_contiguous()` before indexing `data()` as a flat array. For a
+  transpose or slice use `x(i,j)` or `x.strides()`. Use `x.at(i,j)` when
+  indices need bounds checks. Validate shape relationships between inputs
+  before starting a kernel.
+
+**Lifetime.** Never save a borrowed view or pointer after the call. PyCpp
+rejects views as exported results, fields, constructor arguments or nested
+values. For long-lived training state, accept an owning tensor once and move
+it into a C++ class. A returned tensor reference or field is a snapshot.
+An owned tensor can also adopt an existing vector with
+`pycpp::Tensor<float, 2>({rows, cols}, std::move(values))`. A shape mismatch
+raises ValueError. Returning tensors by value in a pair, tuple, vector or
+map also transfers their storage. Slices keep the exporter alive.
+Use `torch.from_numpy(np.asarray(view))` to share a compatible result with
+CPU PyTorch. These calls do not build a PyTorch autograd graph.
+
+**Long calls.** Create `pycpp::gil_scoped_release` once inside a pure C++
+region entered with the GIL held. Its destructor restores the thread state
+on return or exception. Keep Python API calls and Python-backed handles like
+`pycpp::Int` outside this region. Prevent concurrent writes, resizing and
+reuse of the same mutable model while a kernel runs. The guard lets other
+Python threads run and does not parallelize a kernel on its own.
+
+**Verification.** From a disposable copy of [examples/training](examples/training),
+run `pycpp init --adopt --no-ide` with NumPy and PyTorch in the active
+environment, then `python check.py`. The fixture freezes embeddings, applies
+layer normalization, trains one linear projection for three steps and checks
+the loss, gradients, parameters and both moments. A separate test uses
+interleaved Q/K/V views. These small reference loops test data exchange.
+
+For single-call measurements run `python benchmarks/tensors.py` in the
+repository. Add `--baseline /absolute/path/to/previous/pycpp` to rebuild the
+original vector signatures with another version. The first three rows use
+the same signatures on each side. The final two switch from list results
+to a memoryview or in-place updates. Timings exclude compilation, imports,
+input preparation and validation.
+
 ### Queues and repeated keys
 
 ```cpp

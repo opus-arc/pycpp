@@ -12,6 +12,12 @@ pycpp init example
 
 Use a trusted project with your usual Python environment active. PyCpp uses a private Homebrew environment for generation. It does not install Python dependencies into your project. The first init installs the PyCharm integration for your account. Restart PyCharm once if it is already running. If you use a custom location, set `PYCPP_PYCHARM` to the path of PyCharm.app and optionally `PYCPP_PLUGINS` to the IDE plugins directory. Use `pycpp init --no-ide` for terminal-only development.
 
+For CPU training, [borrow a multidimensional tensor](NATIVE.md#training-tensors)
+with `pycpp::TensorView<const float, 4>`, update optimizer state in place with
+`pycpp::TensorView<float, 2>`, or return a `pycpp::Tensor<float, 3>` as a
+typed Python memoryview. The [training example](examples/training/check.py)
+compares C++ gradients, AdamW updates and causal attention against PyTorch.
+
 See [numeric tables and buffers](NATIVE.md#numeric-tables-and-buffers) for
 nested dictionaries, fixed-width matrices, complex arrays and read-only
 C++20 spans. Existing projects can refresh generated files with

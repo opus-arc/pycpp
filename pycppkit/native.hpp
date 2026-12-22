@@ -165,19 +165,23 @@ template<class T> auto to(T&& value) -> decltype(Container<std::decay_t<T>>::wri
 }
 template<class T, class A> PyObject* to(const std::vector<T, A>& values);
 template<class T, class A> PyObject* to(std::vector<T, A>&& values);
-template<class A, class B> PyObject* to(const std::pair<A, B>& value) {
+template<class A, class B> PyObject* to(const std::pair<A, B>& value);
+template<class A, class B> PyObject* to(std::pair<A, B>&& value);
+template<class Pair> PyObject* pair_result(Pair&& value) {
     PyObject* result = PyTuple_New(2);
     if (!result) return nullptr;
     try {
-        auto* first = to(value.first);
+        auto* first = to(std::forward<Pair>(value).first);
         if (!first) throw PythonError{};
         PyTuple_SET_ITEM(result, 0, first);
-        auto* second = to(value.second);
+        auto* second = to(std::forward<Pair>(value).second);
         if (!second) throw PythonError{};
         PyTuple_SET_ITEM(result, 1, second);
     } catch (...) { Py_DECREF(result); throw; }
     return result;
 }
+template<class A, class B> PyObject* to(const std::pair<A, B>& value) { return pair_result(value); }
+template<class A, class B> PyObject* to(std::pair<A, B>&& value) { return pair_result(std::move(value)); }
 // Cache borrowed references to the CPython small ints already in this list.
 // Stop at the first larger value so general integer output keeps a tight loop.
 template<class T> [[gnu::noinline]] Py_ssize_t small_ints(PyObject* list, const T* values, Py_ssize_t n) {

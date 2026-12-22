@@ -30,6 +30,12 @@ template<class... A> void reserve_entries(std::unordered_set<A...>& values, size
     values.reserve(n);
 }
 
+// Members of a temporary result can donate their storage to Python.
+template<class Parent, class T> PyObject* result_item(T& item) {
+    if constexpr (std::is_lvalue_reference_v<Parent>) return to(item);
+    else return to(std::move(item));
+}
+
 template<class Map> struct Mapping {
     static Map read(PyObject* obj) {
         if (!PyDict_Check(obj)) type_error("expected dict");
@@ -64,11 +70,11 @@ template<class Map> struct Mapping {
 #endif
         return result;
     }
-    template<class Entries> static PyObject* write(const Entries& data) {
+    template<class Entries> static PyObject* write(Entries&& data) {
         Owned out(PyDict_New());
-        for (const auto& entry : data) {
+        for (auto& entry : data) {
             Owned key(to(entry.first));
-            Owned value(to(entry.second));
+            Owned value(result_item<Entries>(entry.second));
             if (PyDict_SetItem(out.p, key.p, value.p) < 0) throw PythonError{};
         }
         if (PyDict_Size(out.p) != length(data.size()))
@@ -86,7 +92,7 @@ template<class... A> PyObject* snapshot(const std::map<A...>& data) {
     std::vector<typename Map::value_type> entries;
     entries.reserve(data.size());
     for (const auto& item : data) entries.push_back(item);
-    return Mapping<Map>::write(entries);
+    return Mapping<Map>::write(std::move(entries));
 }
 
 template<class C, bool Set> struct Collection {
@@ -138,15 +144,17 @@ template<class... A> struct Container<std::tuple<A...>> {
             type_error("expected a tuple of the declared length");
         return read_items(obj, std::index_sequence_for<A...>{});
     }
-    static PyObject* write(const Tuple& data) {
+    template<class U> static PyObject* write(U&& data) {
         Owned out(PyTuple_New(sizeof...(A)));
         Py_ssize_t i = 0;
-        auto put = [&](const auto& item) {
-            Owned value(to(item));
+        auto put = [&](auto&& item) {
+            Owned value(to(std::forward<decltype(item)>(item)));
             PyTuple_SET_ITEM(out.p, i, value.release());
             ++i;
         };
-        std::apply([&](const auto&... items) { (put(items), ...); }, data);
+        std::apply([&](auto&&... items) {
+            (put(std::forward<decltype(items)>(items)), ...);
+        }, std::forward<U>(data));
         return out.release();
     }
 };
@@ -159,10 +167,10 @@ template<class T, size_t N> struct Container<std::array<T, N>> {
         for (size_t i = 0; i < N; ++i) result[i] = element<T>(PyTuple_GET_ITEM(items.p, i), "array", i);
         return result;
     }
-    static PyObject* write(const std::array<T, N>& data) {
+    template<class U> static PyObject* write(U&& data) {
         Owned out(PyTuple_New(length(N)));
         for (size_t i = 0; i < N; ++i) {
-            Owned value(to(data[i]));
+            Owned value(result_item<U>(data[i]));
             PyTuple_SET_ITEM(out.p, i, value.release());
         }
         return out.release();
@@ -174,9 +182,9 @@ template<class T> struct Container<std::optional<T>> {
         if (obj == Py_None) return std::nullopt;
         return from<T>(obj);
     }
-    static PyObject* write(const std::optional<T>& value) {
+    template<class U> static PyObject* write(U&& value) {
         if (!value) Py_RETURN_NONE;
-        return to(*value);
+        return to(*std::forward<U>(value));
     }
 };
 

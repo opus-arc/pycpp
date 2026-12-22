@@ -104,6 +104,8 @@ inline double dot(span<const double> a, span<const double> b) {
     return inner_product(a.begin(), a.end(), b.begin(), 0.);
 }
 inline uintptr_t address(span<const double> x) { return reinterpret_cast<uintptr_t>(x.data()); }
+inline uintptr_t token_address(span<const int64_t> x) { return reinterpret_cast<uintptr_t>(x.data()); }
+inline vector<int> tokens(vector<int> x) { return x; }
 class Model {
 public:
     int sum(span<const int, 2> x) const { return x[0] + x[1]; }
@@ -143,6 +145,10 @@ public:
                 pass
             else:
                 x = np.arange(12, dtype=np.float64)
+                ids = np.arange(12, dtype=np.int64)
+                assert cpp.token_address(ids) == ids.ctypes.data
+                assert cpp.tokens(ids[::-3]) == ids[::-3].tolist()
+                with raises(OverflowError): cpp.tokens(np.array([2**50, 0], dtype='i8')[::-1])
                 assert cpp.address(x) == x.ctypes.data
                 assert cpp.dot(x, x) == 506.
                 for v in (x.reshape(4, 3), x.reshape(4, 3)[:, ::-1], x.astype('>f8').reshape(4, 3)):
@@ -150,6 +156,7 @@ public:
                     assert cpp.points(v.astype('f')) == list(map(tuple, v))
                 assert cpp.grid(np.empty((3,0))) == [[], [], []]
                 assert cpp.grid(np.empty((0,3))) == []
+                assert cpp.grid(x.reshape(3,4).T) == x.reshape(3,4).T.tolist()
                 z = np.array([2+4j, 1-1j], dtype=np.complex128)
                 assert cpp.fft(z) == z.tolist()
                 assert cpp.bands(z.astype('F').reshape(1, 2)) == [tuple(z)]
