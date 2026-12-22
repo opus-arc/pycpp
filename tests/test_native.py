@@ -33,6 +33,160 @@ class Native(unittest.TestCase):
         self.cmd(sys.executable, '-X', 'dev', '-c', 'import cpp, sys\n' + textwrap.dedent(code))
         ast.parse(self.stub.read_text())
 
+    def test_bulk_conversion(self):
+        self.h.write_text("""
+#include "tools/pycpp.hpp"
+#include <map>
+#include <vector>
+using Ids = std::vector<int>;
+using Handles = std::vector<pycpp::Int>;
+inline Handles keep(Handles data) { return data; }
+inline Handles invalid() { return Handles(1); }
+inline Ids ids(Ids x) { return x; }
+inline std::vector<unsigned> keys(std::vector<unsigned> x) { return x; }
+inline std::vector<double> scores(std::vector<double> x) { return x; }
+inline std::vector<bool> flags(std::vector<bool> x) { return x; }
+inline std::map<int,int> table(std::map<int,int> x) { return x; }
+inline std::vector<std::pair<int,int>> pairs(std::vector<std::pair<int,int>> x) { return x; }
+""")
+        self.check("""
+            import array, math, unittest
+            raises = unittest.TestCase().assertRaises
+            values = [0, -1, 2**30, -2**31, 2**31-1]
+            assert cpp.ids(values) == cpp.ids(tuple(values)) == values
+            assert cpp.ids(iter(values)) == values and cpp.ids([]) == []
+            huge = 10**80
+            before = sys.getrefcount(huge)
+            copy = cpp.keep([huge, huge])
+            assert copy[0] is copy[1] is huge and sys.getrefcount(huge) == before + 2
+            del copy
+            with raises(TypeError): cpp.keep([huge, True])
+            with raises(ValueError): cpp.invalid()
+            assert sys.getrefcount(huge) == before
+            assert cpp.flags([True, False]) == [True, False]
+            with raises(TypeError): cpp.flags([True, 0])
+            for code in 'ilq':
+                buf = array.array(code, values)
+                assert cpp.ids(buf) == cpp.ids(memoryview(buf).toreadonly()) == values
+                assert cpp.ids(memoryview(buf)[::-1]) == values[::-1]
+                buf.append(7)  # No leaked buffer export.
+            assert cpp.ids(b'abc') == [97, 98, 99]
+            assert cpp.keys(array.array('Q', [0, 2**32-1])) == [0, 2**32-1]
+            for x in (array.array('q', [-1]), array.array('Q', [2**32])):
+                with raises(OverflowError): cpp.keys(x)
+                x.append(0)
+            for x in (-2**31-1, 2**31):
+                with raises(OverflowError): cpp.ids(array.array('q', [7, x]))
+                with raises(OverflowError): cpp.ids([7, x])
+            unaligned = memoryview(b'!' + array.array('i', values).tobytes())[1:].cast('i')
+            assert cpp.ids(unaligned) == values
+            assert cpp.ids(memoryview(b'').cast('i')) == []
+            assert cpp.scores([1, 2., -3]) == [1., 2., -3.]
+            for code in 'fd':
+                out = cpp.scores(array.array(code, [-0., 1.25, float('inf'), float('nan')]))
+                assert math.copysign(1, out[0]) == -1 and math.isnan(out[-1])
+                assert out[1:3] == [1.25, float('inf')]
+            class Reverse(array.array):
+                def __iter__(self): return reversed(self.tolist())
+            class Other(list):
+                def __iter__(self): return iter((7, 9))
+            assert cpp.ids(Reverse('i', values)) == values[::-1]
+            assert cpp.ids(Other(values)) == [7, 9]
+            for data in ([i%257 for i in range(4096)], [1]*2048 + [-1, 1000000]):
+                result = cpp.ids(data)
+                assert result == data and result is not data
+                assert type(result) is list and all(type(i) is int for i in result)
+            class Mutate:
+                def __index__(self):
+                    calls.append(1)
+                    source.clear()
+                    return 42
+                def __float__(self): return float(self.__index__())
+            for fn, source, expected in [
+                (cpp.ids, [8, Mutate(), 7], [8, 42, 7]),
+                (cpp.scores, [0., Mutate(), 7.], [0., 42., 7.]),
+                (cpp.pairs, [(1, 2), (3, Mutate()), (5, 6)], [(1, 2), (3, 42), (5, 6)]),
+                (cpp.table, {1: 2, 3: Mutate(), 5: 6}, {1: 2, 3: 42, 5: 6}),
+            ]:
+                calls = []
+                assert fn(source) == expected and not source and calls == [1]
+            class Key:
+                compare = True
+                def __init__(self, i): self.i = i
+                def __hash__(self): return 1
+                def __eq__(self, other):
+                    if not self.compare: raise AssertionError("re-hashed the input")
+                    return self is other
+                def __index__(self): return self.i
+            sparse = {Key(i): i for i in range(128)}
+            for k in list(sparse)[10:]: del sparse[k]
+            Key.compare = False
+            assert cpp.table(sparse) == {i: i for i in range(10)}
+            Key.compare = True
+            with raises(ValueError): cpp.table({Key(1): 2, 1: 3})
+            try:
+                import numpy as np
+            except ImportError:
+                pass
+            else:
+                for dtype in (np.int32, np.int64, '>i4'):
+                    x = np.array(values, dtype=dtype)
+                    assert cpp.ids(x) == values and cpp.ids(x[::2]) == values[::2]
+                with raises(OverflowError): cpp.ids(np.array([2**31], dtype=np.int64))
+                with raises(TypeError): cpp.keys(np.array([7], dtype=np.uint32))
+                class Reversed(np.ndarray):
+                    def __iter__(self): return iter(self.tolist()[::-1])
+                assert cpp.ids(np.array(values).view(Reversed)) == values[::-1]
+        """)
+
+    def test_owner_and_constructor_paths(self):
+        (self.pkg/'nodes.hpp').write_text('struct Node { int key; };\n')
+        self.h.write_text("""
+#include "nodes.hpp"
+#include <vector>
+class Chain {
+    std::vector<Node> nodes;
+public:
+    Chain(int k) : nodes{{k}} {}
+    [[clang::annotate("pycpp:lookup")]]
+    Node* find(int key) { return nodes.size() && nodes[0].key == key ? &nodes[0] : nullptr; }
+    int read(const Node* p) { return p->key; }
+    void grow() { nodes.reserve(1000); }
+    void clear() { nodes.clear(); }
+    int apply(Node* p, const std::vector<int>& data) { return p->key + data.at(0); }
+};
+""")
+        self.check("""
+            import gc, unittest
+            raises = unittest.TestCase().assertRaises
+            cls = cpp.Chain
+            for obj in (cls(2), cls(*(2,)), cls.__new__(cls, 2), type.__call__(cls, 2)):
+                ref = obj.find(2)
+                obj.grow()
+                assert obj.read(ref) == 2
+                with raises(ValueError): cls(2).read(ref)
+                with raises(TypeError): obj.read(2)
+                obj.clear()
+                with raises(ReferenceError): obj.read(ref)
+            with raises(TypeError): cls(k=1)
+            with raises(TypeError): cls.__new__(cls, k=1)
+            with raises(TypeError): cls(1, 2)
+            class Reenter:
+                def __index__(self):
+                    obj.clear()
+                    return 1
+            obj = cls(4)
+            ref = obj.find(4)
+            with raises(ReferenceError): obj.apply(ref, [0, 1, Reenter()])
+            class Recursive:
+                def __index__(self):
+                    cls(self)
+                    return 1
+            with raises(RecursionError): cls(Recursive())
+            assert cls(5).find(5).key == 5
+            gc.collect()
+        """)
+
     def test_overloaded_constructors(self):
         self.h.write_text("""
 #include <vector>

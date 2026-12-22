@@ -79,11 +79,17 @@ template<class T> [[gnu::always_inline]] inline T integer(PyObject* obj) {
         }
     }
 #elif PY_MAJOR_VERSION == 3 && PY_MINOR_VERSION == 11 && defined(PyLong_SHIFT) && !defined(PYCPP_PORTABLE_LONG)
-    // CPython 3.11 has no compact helpers. Read only positive single-digit
-    // values that fit the destination. The digit of zero may be uninitialized.
+    // Never read the digit of zero. A full digit fits these destinations.
     if constexpr (std::numeric_limits<T>::digits >= PyLong_SHIFT) {
-        if (__builtin_expect(PyLong_CheckExact(obj) && Py_SIZE(obj) == 1, 1))
-            return static_cast<T>(reinterpret_cast<PyLongObject*>(obj)->ob_digit[0]);
+        if (PyLong_CheckExact(obj)) {
+            auto size = Py_SIZE(obj);
+            auto* n = reinterpret_cast<PyLongObject*>(obj);
+            if (__builtin_expect(size == 1, 1)) return static_cast<T>(n->ob_digit[0]);
+            if (size == 0) return 0;
+            if constexpr (std::is_signed_v<T>) {
+                if (size == -1) return -static_cast<T>(n->ob_digit[0]);
+            }
+        }
     }
 #endif
     if constexpr (std::is_signed_v<T>) {
@@ -104,6 +110,7 @@ template<class A, class B> struct is_pair<std::pair<A, B>> : std::true_type {};
 template<class T> struct is_vector : std::false_type {};
 template<class T, class A> struct is_vector<std::vector<T, A>> : std::true_type {};
 template<class T> struct Container;
+template<class V> V read_vector(PyObject* obj);
 
 template<class T> T from(PyObject* obj) {
     if constexpr (std::is_same_v<T, pycpp::Int>) {
@@ -130,18 +137,7 @@ template<class T> T from(PyObject* obj) {
         return {from<typename T::first_type>(PyTuple_GET_ITEM(obj, 0)),
                 from<typename T::second_type>(PyTuple_GET_ITEM(obj, 1))};
     } else if constexpr (is_vector<T>::value) {
-        // Take a stable snapshot before a conversion can call back into Python.
-        PyObject* seq = PySequence_Tuple(obj);
-        if (!seq) throw PythonError{};
-        T result;
-        try {
-            auto n = PyTuple_GET_SIZE(seq);
-            result.reserve(n);
-            for (Py_ssize_t i = 0; i < n; ++i)
-                result.push_back(from<typename T::value_type>(PyTuple_GET_ITEM(seq, i)));
-        } catch (...) { Py_DECREF(seq); throw; }
-        Py_DECREF(seq);
-        return result;
+        return read_vector<T>(obj);
     } else return Container<T>::read(obj);
 }
 
@@ -155,13 +151,15 @@ inline PyObject* to(pycpp::Int v) {
     if (!v) throw std::invalid_argument("empty pycpp::Int");
     return v.release();
 }
-inline PyObject* to(std::string s) {
+inline PyObject* to(const std::string& s) {
     return PyUnicode_DecodeUTF8(s.data(), length(s.size()), "strict");
 }
 template<class T, std::enable_if_t<std::is_arithmetic_v<T>, int> = 0>
 PyObject* to(T value) {
     if constexpr (std::is_same_v<T, bool>) return PyBool_FromLong(value);
     else if constexpr (std::is_floating_point_v<T>) return PyFloat_FromDouble(value);
+    else if constexpr (std::numeric_limits<T>::digits <= std::numeric_limits<long>::digits)
+        return PyLong_FromLong(static_cast<long>(value));
     else if constexpr (std::is_signed_v<T>) return PyLong_FromLongLong(value);
     else return PyLong_FromUnsignedLongLong(value);
 }
@@ -169,6 +167,7 @@ template<class T> auto to(const T& value) -> decltype(Container<T>::write(value)
     return Container<T>::write(value);
 }
 template<class T, class A> PyObject* to(const std::vector<T, A>& values);
+template<class T, class A> PyObject* to(std::vector<T, A>&& values);
 template<class A, class B> PyObject* to(const std::pair<A, B>& value) {
     PyObject* result = PyTuple_New(2);
     if (!result) return nullptr;
@@ -182,13 +181,41 @@ template<class A, class B> PyObject* to(const std::pair<A, B>& value) {
     } catch (...) { Py_DECREF(result); throw; }
     return result;
 }
-template<class T, class A> PyObject* to(const std::vector<T, A>& values) {
+// Cache borrowed references to the CPython small ints already in this list.
+// Stop at the first larger value so general integer output keeps a tight loop.
+template<class T> [[gnu::noinline]] Py_ssize_t small_ints(PyObject* list, const T* values, Py_ssize_t n) {
+    PyObject* small[257]{};
+    Py_ssize_t i = 0;
+    for (; i < n; ++i) {
+        auto x = static_cast<unsigned long long>(values[i]);
+        if (x > 256) break;
+        auto*& item = small[x];
+        if (item) Py_INCREF(item);
+        else {
+            item = PyLong_FromLong(static_cast<long>(x));
+            if (!item) throw PythonError{};
+        }
+        PyList_SET_ITEM(list, i, item);
+    }
+    return i;
+}
+
+template<class V> PyObject* vector_result(V& values) {
+    using T = typename V::value_type;
     auto n = length(values.size());
     PyObject* list = PyList_New(n);
     if (!list) return nullptr;
     try {
-        for (Py_ssize_t i = 0; i < n; ++i) {
-            auto* v = to(static_cast<const T&>(values[i]));
+        Py_ssize_t i = 0;
+        if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+            if (n >= 1024) i = small_ints(list, values.data(), n);
+        }
+        for (; i < n; ++i) {
+            // Transfer owned pycpp::Int handles. A live vector stays untouched.
+            PyObject* v;
+            if constexpr (std::is_const_v<V> || std::is_same_v<T, bool>)
+                v = to(static_cast<const T&>(values[i]));
+            else v = to(std::move(values[i]));
             if (!v) throw PythonError{};
             PyList_SET_ITEM(list, i, v);
         }
@@ -196,7 +223,10 @@ template<class T, class A> PyObject* to(const std::vector<T, A>& values) {
     return list;
 }
 
-template<class T> PyObject* snapshot(T value) { return to(value); }
+template<class T, class A> PyObject* to(const std::vector<T, A>& values) { return vector_result(values); }
+template<class T, class A> PyObject* to(std::vector<T, A>&& values) { return vector_result(values); }
+
+template<class T> PyObject* snapshot(T value) { return to(std::move(value)); }
 
 inline PyObject* iterator(PyObject* snapshot) {
     if (!snapshot) return nullptr;
@@ -207,6 +237,7 @@ inline PyObject* iterator(PyObject* snapshot) {
 
 // Store the native object inside its final Python type. No second allocation.
 template<class T> inline constexpr int member_slot = -1;
+template<class T> inline constexpr bool has_children = false;
 template<class T> struct Box {
     PyObject_HEAD
     static_assert(alignof(T) <= alignof(void*), "over-aligned class: store it behind a pointer");
@@ -219,21 +250,34 @@ template<class T> struct Box {
         T* target;
     };
     static constexpr bool shareable = member_slot<T> >= 0;
-    std::conditional_t<shareable, Shared, Local> storage;
+    using Storage = std::conditional_t<shareable, Shared, Local>;
+    // Only owners need a slot table. Their type holds the module alive.
+    // Keep the table, never a pointer to a removable child.
+    struct Plain { Storage value; };
+    struct Parent { Storage value; PyObject** types; };
+    std::conditional_t<has_children<T>, Parent, Plain> storage;
+    static PyObject** types(PyObject* obj) noexcept {
+        return reinterpret_cast<Box*>(obj)->storage.types;
+    }
 
-    static PyObject* allocate(PyTypeObject* type) {
+    static PyObject* allocate(PyTypeObject* type, PyObject** types = nullptr) {
         // Generated types are final and fixed-size. Both view and value
-        // constructors initialize their active storage, so a view needn't
-        // zero-fill space for a potentially large C++ object.
-        if constexpr (shareable) {
-            if (!PyType_HasFeature(type, Py_TPFLAGS_HAVE_GC))
-                return reinterpret_cast<PyObject*>(PyObject_New(Box, type));
+        // constructors initialize their active storage. Skip tp_alloc's
+        // redundant zero-fill for non-GC types.
+        if constexpr (has_children<T>) {
+            if (!types) types = static_cast<PyObject**>(PyType_GetModuleState(type));
+            if (!types) throw std::runtime_error("owner type unavailable");
         }
-        return type->tp_alloc(type, 0);
+        auto* obj = PyType_HasFeature(type, Py_TPFLAGS_HAVE_GC)
+            ? type->tp_alloc(type, 0) : reinterpret_cast<PyObject*>(PyObject_New(Box, type));
+        if constexpr (has_children<T>) {
+            if (obj) reinterpret_cast<Box*>(obj)->storage.types = types;
+        }
+        return obj;
     }
 
     static T& get(PyObject* self) noexcept {
-        auto& s = reinterpret_cast<Box*>(self)->storage;
+        auto& s = reinterpret_cast<Box*>(self)->storage.value;
         if constexpr (shareable) return *s.target;
         else return *std::launder(reinterpret_cast<T*>(s.data));
     }
@@ -241,7 +285,7 @@ template<class T> struct Box {
         auto* obj = allocate(type);
         if (!obj) return nullptr;
         try {
-            auto& s = reinterpret_cast<Box*>(obj)->storage;
+            auto& s = reinterpret_cast<Box*>(obj)->storage.value;
             auto* value = ::new (s.data) T(std::forward<Args>(args)...);
             if constexpr (shareable) s.target = value;
         } catch (...) {
@@ -254,15 +298,24 @@ template<class T> struct Box {
     static void drop(PyObject* self) noexcept {
         auto* type = Py_TYPE(self);
         if constexpr (shareable) {
-            auto& s = reinterpret_cast<Box*>(self)->storage;
+            auto& s = reinterpret_cast<Box*>(self)->storage.value;
             if (static_cast<void*>(s.target) == static_cast<void*>(&s)) s.target->~T();
             else Py_DECREF(s.owner);
         } else get(self).~T();
         type->tp_free(self);
         Py_DECREF(type);
     }
+    template<auto Construct>
+    static PyObject* fast_new(PyObject* cls, PyObject* const* args, size_t nargs, PyObject* names) {
+        if (Py_EnterRecursiveCall(" while calling a Python object")) return nullptr;
+        auto* obj = Construct(reinterpret_cast<PyTypeObject*>(cls), args, PyVectorcall_NARGS(nargs),
+                              names && PyTuple_GET_SIZE(names));
+        Py_LeaveRecursiveCall();
+        return obj;
+    }
     template<bool AttachModule = false>
-    static int publish(PyObject* module, const char* name, PyType_Slot* slots) {
+    static int publish(PyObject* module, const char* name, PyType_Slot* slots, vectorcallfunc construct) {
+        static_assert(!has_children<T> || AttachModule);
         const char* base = PyModule_GetName(module);
         if (!base) return -1;
         auto path = std::string(base) + "." + name;
@@ -274,6 +327,10 @@ template<class T> struct Box {
         auto* cls = AttachModule ? PyType_FromModuleAndSpec(module, &spec, nullptr)
                                  : PyType_FromSpec(&spec);
         if (!cls) return -1;
+#ifdef Py_TPFLAGS_IMMUTABLETYPE
+        // Our final immutable types have a fixed tp_new and no custom tp_init.
+        reinterpret_cast<PyTypeObject*>(cls)->tp_vectorcall = construct;
+#endif
         if constexpr (shareable) {
             auto** types = static_cast<PyObject**>(PyModule_GetState(module));
             Py_INCREF(cls);

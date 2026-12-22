@@ -83,6 +83,7 @@ def argument(kind, item):
 
 @dataclass(frozen=True)
 class Lookup:
+    owner: str
     name: str
     alias: str
     cpp: str
@@ -120,7 +121,7 @@ def lookup_types(owner, offset):
         if decl.get_usr() in lookups or any(r.alias == alias for r in lookups.values()):
             reject(m, 'duplicate reference type or lookup')
         cpp = f'detail::KeyRef<::{owner.spelling}, &::{owner.spelling}::{name}, {offset + len(lookups)}>'
-        lookups[decl.get_usr()] = Lookup(name, alias, cpp)
+        lookups[decl.get_usr()] = Lookup(owner.spelling, name, alias, cpp)
     return lookups
 
 
@@ -369,21 +370,21 @@ def describe(c, offset, members):
 
 def constructor_body(name, ctors):
     def make(count):
-        args = ctors[count].unpack([f'PyTuple_GET_ITEM(args, {i})' for i in range(count)])
+        args = ctors[count].unpack([f'args[{i}]' for i in range(count)])
         return f"return B::make(type{', ' if args else ''}{args});"
 
     if len(ctors) == 1:
         count = next(iter(ctors))
-        return f"""if (PyTuple_GET_SIZE(args) != {count} || (kw && PyDict_Size(kw)))
+        return f"""if (argc != {count} || keywords)
             detail::type_error("{name} expects {count} positional arguments");
         {make(count)}"""
     # Choose the signature before conversion. An iterable may be single-use.
     counts = sorted(ctors)
     cases = '\n'.join(f'        case {n}: {make(n)}' for n in counts)
     allowed = ', '.join(map(str, counts[:-1])) + ' or ' + str(counts[-1])
-    return f"""if (kw && PyDict_Size(kw))
+    return f"""if (keywords)
             detail::type_error("{name} accepts positional arguments only");
-        switch (PyTuple_GET_SIZE(args)) {{
+        switch (argc) {{
 {cases}
         default: detail::type_error("{name} expects {allowed} positional arguments");
         }}"""
@@ -408,10 +409,13 @@ def render(c, names, refs, members):
     code = [f"""namespace {ns} {{
 namespace detail = ::pycpp_detail;
 using B = detail::Box<::{name}>;
-static PyObject* create(PyTypeObject* type, PyObject* args, PyObject* kw) {{
+static PyObject* construct(PyTypeObject* type, PyObject* const* args, Py_ssize_t argc, bool keywords) {{
     try {{
         {constructor_body(name, ctors)}
     }} catch (...) {{ return detail::translate(); }}
+}}
+static PyObject* create(PyTypeObject* type, PyObject* args, PyObject* kw) {{
+    return construct(type, PySequence_Fast_ITEMS(args), PyTuple_GET_SIZE(args), kw && PyDict_Size(kw));
 }}"""]
     table = []
     slots = {'Py_tp_new':'create', 'Py_tp_dealloc':'B::drop', 'Py_tp_methods':'methods'}
@@ -521,7 +525,7 @@ static PyObject* create(PyTypeObject* type, PyObject* args, PyObject* kw) {{
     code.append(f'}} // namespace {ns}')
     attach = lookups or any(isinstance(m.result, Member) for m in methods.values())
     publish = 'publish<true>' if attach else 'publish'
-    installs.append(f'{ns}::B::{publish}(m, "{name}", {ns}::slots)')
+    installs.append(f'{ns}::B::{publish}(m, "{name}", {ns}::slots, {ns}::B::fast_new<{ns}::construct>)')
     types = [kind for method in (*ctors.values(), *methods.values())
              for kind in (method.result, *(arg[1] for arg in method.args)) if isinstance(kind, str)]
     return '\n'.join(stub)+'\n', '\n'.join(code)+'\n', installs, types
@@ -624,7 +628,8 @@ def function(c):
     return stub, code, entry, [*types, result]
 
 
-def emit(classes, functions, ref_count, members):
+def emit(classes, functions, refs, members):
+    ref_count = len(refs)
     stubs, code, installs, methods = [], [], [], []
     used = []
     for hint, wrapper, calls, types in classes:
@@ -648,12 +653,17 @@ def emit(classes, functions, ref_count, members):
         stub = 'from typing import Iterator as _Iterator\n\n' + stub
     methods.append('{nullptr, nullptr, 0, nullptr}')
     support = Path(__file__).with_suffix('.hpp').read_text()
+    if any('std::vector<' in t for t in used):
+        support += Path(__file__).with_name('bulk.hpp').read_text()
     extra = ('map', 'unordered_map', 'set', 'unordered_set', 'tuple', 'array',
              'optional', 'complex', 'list', 'deque')
     if any(f'std::{tag}<' in t for t in used for tag in extra):
         support += Path(__file__).with_name('containers.hpp').read_text()
     size, hooks = '0', ''
     if ref_count:
+        owners = {r.owner for r in refs if isinstance(r, Lookup)} | {m.owner for m in members.values()}
+        for owner in sorted(owners):
+            support += f'template<> inline constexpr bool pycpp_detail::has_children<::{owner}> = true;\n'
         support += Path(__file__).with_name('references.hpp').read_text()
         if members:
             support += Path(__file__).with_name('members.hpp').read_text() + member_code(members)

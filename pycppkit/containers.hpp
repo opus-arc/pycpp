@@ -14,6 +14,8 @@ namespace pycpp_detail {
 struct Owned {
     PyObject* p;
     explicit Owned(PyObject* obj) : p(obj) { if (!p) throw PythonError{}; }
+    Owned(Owned&& other) noexcept : p(other.release()) {}
+    static Owned borrow(PyObject* obj) { Py_INCREF(obj); return Owned(obj); }
     Owned(const Owned&) = delete;
     Owned& operator=(const Owned&) = delete;
     ~Owned() { Py_XDECREF(p); }
@@ -23,19 +25,35 @@ struct Owned {
 template<class Map> struct Mapping {
     static Map read(PyObject* obj) {
         if (!PyDict_Check(obj)) type_error("expected dict");
-        // A key or value conversion can call Python and change the dictionary.
-        Owned items(PyDict_Items(obj));
         Map result;
+        auto add = [&](PyObject* k, PyObject* v) {
+            auto key = from<typename Map::key_type>(k);
+            auto value = from<typename Map::mapped_type>(v);
+            auto size = result.size();
+            result.emplace_hint(result.end(), std::move(key), std::move(value));
+            if (result.size() == size)
+                throw std::invalid_argument("duplicate map key after conversion");
+        };
+#ifndef Py_GIL_DISABLED
+        // Hold the original pairs across conversion callbacks. A dict copy
+        // can re-compare colliding keys, and dict.items allocates N tuples.
+        std::vector<std::pair<Owned, Owned>> items;
+        items.reserve(PyDict_Size(obj));
+        Py_ssize_t pos = 0;
+        PyObject *k, *v;
+        while (PyDict_Next(obj, &pos, &k, &v))
+            items.emplace_back(Owned::borrow(k), Owned::borrow(v));
+        for (auto& item : items) add(item.first.p, item.second.p);
+#else
+        Owned items(PyDict_Items(obj));
         for (Py_ssize_t i = 0; i < PyList_GET_SIZE(items.p); ++i) {
             auto* pair = PyList_GET_ITEM(items.p, i);
-            auto key = from<typename Map::key_type>(PyTuple_GET_ITEM(pair, 0));
-            auto value = from<typename Map::mapped_type>(PyTuple_GET_ITEM(pair, 1));
-            if (!result.emplace(std::move(key), std::move(value)).second)
-                throw std::invalid_argument("duplicate map key after conversion");
+            add(PyTuple_GET_ITEM(pair, 0), PyTuple_GET_ITEM(pair, 1));
         }
+#endif
         return result;
     }
-    static PyObject* write(const Map& data) {
+    template<class Entries> static PyObject* write(const Entries& data) {
         Owned out(PyDict_New());
         for (const auto& entry : data) {
             Owned key(to(entry.first));
@@ -49,6 +67,16 @@ template<class Map> struct Mapping {
 };
 template<class... A> struct Container<std::map<A...>> : Mapping<std::map<A...>> {};
 template<class... A> struct Container<std::unordered_map<A...>> : Mapping<std::unordered_map<A...>> {};
+
+// A live map must be copied before any Python allocation can run GC callbacks.
+// Keep its iteration order, without allocating and rebuilding a second tree.
+template<class... A> PyObject* snapshot(const std::map<A...>& data) {
+    using Map = std::map<A...>;
+    std::vector<typename Map::value_type> entries;
+    entries.reserve(data.size());
+    for (const auto& item : data) entries.push_back(item);
+    return Mapping<Map>::write(entries);
+}
 
 template<class C, bool Set> struct Collection {
     static C read(PyObject* obj) {

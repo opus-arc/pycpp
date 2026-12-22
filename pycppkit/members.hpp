@@ -15,12 +15,12 @@ PyObject* view_of(PyObject* self, Child* result, Fields... fields) {
         PyErr_SetString(PyExc_ReferenceError, "pointer does not refer to a direct member of this owner");
         return nullptr;
     }
-    auto** types = static_cast<PyObject**>(PyType_GetModuleState(Py_TYPE(self)));
+    auto** types = Box<Owner>::types(self);
     if (!types || !types[member_slot<Child>]) throw std::runtime_error("member type unavailable");
     auto* type = reinterpret_cast<PyTypeObject*>(types[member_slot<Child>]);
-    auto* obj = Box<Child>::allocate(type);
+    auto* obj = Box<Child>::allocate(type, types);
     if (!obj) return nullptr;
-    auto& storage = reinterpret_cast<Box<Child>*>(obj)->storage;
+    auto& storage = reinterpret_cast<Box<Child>*>(obj)->storage.value;
     Py_INCREF(self);
     storage.owner = self;
     storage.target = result;

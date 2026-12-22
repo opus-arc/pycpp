@@ -54,7 +54,8 @@ def init(root, pkg, opts, bridge=False):
     py = opts.python or shutil.which('python') or shutil.which('python3') or sys.executable
     output(py, '-I', '-c', 'import sys; assert sys.version_info >= (3, 9), "Python 3.9+ required"')
     generator = hashlib.sha256((std + clang + sdk + output(clang, '--version')).encode())
-    for file in ('generate.py', 'native.py', 'native.hpp', 'references.hpp', 'members.hpp', 'containers.hpp', 'pycpp.hpp'):
+    for file in ('generate.py', 'native.py', 'native.hpp', 'bulk.hpp', 'references.hpp',
+                 'members.hpp', 'containers.hpp', 'pycpp.hpp'):
         generator.update(Path(__file__).with_name(file).read_bytes())
     version = generator.hexdigest()
     prefix = tool_prefix()

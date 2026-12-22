@@ -5,10 +5,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import sysconfig
-import tempfile
 import time
 
 
@@ -17,6 +15,7 @@ def write(path, data):
         data = data.encode()
     if path.is_file() and path.read_bytes() == data:
         return False
+    import tempfile
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         f.write(data)
     os.replace(f.name, path)
@@ -70,6 +69,7 @@ def sync(pkg, cfg, via):
             return before
         started = time.time()
         # Keep the build interpreter isolated from PyCharm's multiprocess debugger.
+        import subprocess
         p = subprocess.run(['/usr/bin/env', cfg['tool'], '-I', '-m', 'pycppkit.generate', str(pkg)],
                            capture_output=True, text=True)
         if before != inputs(pkg, old.get('deps', [])):
@@ -95,6 +95,7 @@ def sync(pkg, cfg, via):
 
 
 def run(command, cache):
+    import subprocess
     p = subprocess.run(command, capture_output=True, text=True)
     if p.returncode:
         record(cache, 'failed', command=command[0], code=p.returncode)

@@ -113,6 +113,7 @@ BRIDGE_FILES = {
 !/_pycpp/_native.cpython-3[0-9][0-9]t-darwin.so
 ''',
 }
+RUNTIME_148 = '92a30cabae37b04aedd141f9cedef5a03c2e8d6bf49f58166f444d3785e85a45'
 RUNTIME_131 = '91af575ab3ebcf0b095256c73efa47b25bbf43659d7c364841fdc91e59b476b1'
 CMAKE_131 = 'e893fc6e2db7518ac0837865898892064ca20a2dd2767b70bc0788ad945c0e9a'
 
@@ -156,7 +157,7 @@ def managed_file(path):
     return path.is_file() and not path.is_symlink() and (
         digest(path) == digest(template(path.name))
         or (path.name == 'CMakeLists.txt' and digest(path) in (OLD_CMAKE, CMAKE_131))
-        or (path.name == 'runtime.py' and digest(path) in (OLD_RUNTIME, RUNTIME_110, RUNTIME_120, RUNTIME_131)))
+        or (path.name == 'runtime.py' and digest(path) in (OLD_RUNTIME, RUNTIME_110, RUNTIME_120, RUNTIME_131, RUNTIME_148)))
 
 
 def read_json(path):

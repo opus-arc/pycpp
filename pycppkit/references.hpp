@@ -31,7 +31,7 @@ template<class Owner, auto Lookup, size_t Slot> struct KeyRef {
     int key;
 
     static PyTypeObject* type_of(PyObject* owner) {
-        auto** types = static_cast<PyObject**>(PyType_GetModuleState(Py_TYPE(owner)));
+        auto** types = Box<Owner>::types(owner);
         if (!types || !types[Slot]) throw std::runtime_error("reference type unavailable");
         return reinterpret_cast<PyTypeObject*>(types[Slot]);
     }

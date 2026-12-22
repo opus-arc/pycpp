@@ -327,7 +327,36 @@ The built-ins have interpreter specializations unavailable to custom types.
 
 Where the CPython headers expose compact integer macros, generated readers take the
 fast path for exact compact ints and fall back to checked conversion otherwise.
-On CPython 3.11, a positive exact int with one digit is read directly only when
-the target type can hold the whole digit. Other values use the Python C API.
+On CPython 3.11, zero and single-digit exact integers can be read directly
+when the target type covers the digit and its sign. Other values use the Python C API.
 Set `target_compile_definitions(_native PRIVATE PYCPP_PORTABLE_LONG=1)` in
 `cpp/tools/options.cmake` to test the fallback on the same interpreter.
+
+
+### Measuring one training call
+
+Use the bulk benchmark to measure a single call per sample. Each build uses
+the same C++ definitions. The runner alternates builds in randomized order,
+checks every result and records the raw samples. Input creation, compilation,
+import, output validation and disposal of Python results are outside the timer.
+Input cases include a C++ checksum. The output cases read snapshots from
+an existing model. NumPy cases run when NumPy is already available.
+
+```sh
+python benchmarks/bulk.py --baseline "$OLD_PYCPP" --cli "$PYCPP_BIN" --json bulk.json
+python benchmarks/objects.py --baseline "$OLD_PYCPP" --cli "$PYCPP_BIN" --json objects.json
+```
+
+The second benchmark repeats short operations to resolve constructor, member
+view and node reference costs. Its timings include the Python loop and the
+release of temporary objects. A node reference still resolves the key against
+its owner on every use. An owner keeps one extra pointer to its module's type
+table. Child addresses are never cached for removable nodes.
+
+On GIL builds, exact numeric lists and tuples can populate a vector directly.
+A conversion hook, subclass or unsupported element shape takes the snapshot
+path. Compatible 1-D, contiguous, native-format buffers from memoryview,
+bytes, bytearray, array.array and NumPy arrays can populate numeric vectors
+without creating a Python object for every input element. The vector owns
+its storage. No Python buffer is retained after conversion. A returned
+`std::vector<int>` still becomes an independent Python list of integers.
