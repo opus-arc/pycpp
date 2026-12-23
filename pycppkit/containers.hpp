@@ -11,17 +11,6 @@
 #include <unordered_set>
 
 namespace pycpp_detail {
-struct Owned {
-    PyObject* p;
-    explicit Owned(PyObject* obj) : p(obj) { if (!p) throw PythonError{}; }
-    Owned(Owned&& other) noexcept : p(other.release()) {}
-    static Owned borrow(PyObject* obj) { Py_INCREF(obj); return Owned(obj); }
-    Owned(const Owned&) = delete;
-    Owned& operator=(const Owned&) = delete;
-    ~Owned() { Py_XDECREF(p); }
-    PyObject* release() noexcept { return std::exchange(p, nullptr); }
-};
-
 template<class C> void reserve_entries(C&, size_t) {}
 template<class... A> void reserve_entries(std::unordered_map<A...>& values, size_t n) {
     values.reserve(n);
@@ -159,11 +148,13 @@ template<class... A> struct Container<std::tuple<A...>> {
     }
 };
 
+template<class T, size_t N> bool array_buffer(PyObject*, std::array<T, N>&);
 template<class T, size_t N> struct Container<std::array<T, N>> {
     static std::array<T, N> read(PyObject* obj) {
+        std::array<T, N> result{};
+        if (!PyTuple_CheckExact(obj) && !PyList_CheckExact(obj) && array_buffer(obj, result)) return result;
         Owned items(PySequence_Tuple(obj));
         if (PyTuple_GET_SIZE(items.p) != length(N)) type_error("wrong length for std::array");
-        std::array<T, N> result{};
         for (size_t i = 0; i < N; ++i) result[i] = element<T>(PyTuple_GET_ITEM(items.p, i), "array", i);
         return result;
     }

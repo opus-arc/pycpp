@@ -16,7 +16,7 @@ from .project import (ENTRY, PUBLIC_ENTRY, INNER_ENTRY, BRIDGE, BRIDGE_FILES, bi
 from .runtime import digest, outputs, prepare, tools_dir
 from .locations import destination, forget, import_hint, initialization, list_packages, locate, move, project_root, remember
 
-VERSION = '1.7.0'
+VERSION = '2.0.0'
 
 
 def output(*cmd):
@@ -59,7 +59,7 @@ def init(root, pkg, opts, bridge=False):
     generator = hashlib.sha256((std + clang + sdk + output(clang, '--version')).encode())
     for file in ('generate.py', 'native.py', 'native.hpp', 'bulk.hpp', 'references.hpp',
                  'members.hpp', 'containers.hpp', 'adaptors.hpp', 'values.hpp', 'science.hpp',
-                 'text.hpp', 'span.hpp', 'tensor.hpp', 'pycpp.hpp'):
+                 'text.hpp', 'span.hpp', 'vector_buffer.hpp', 'pycpp.hpp'):
         generator.update(Path(__file__).with_name(file).read_bytes())
     version = generator.hexdigest()
     prefix = tool_prefix()

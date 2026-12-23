@@ -13,6 +13,17 @@
 namespace pycpp_detail {
 struct PythonError {};
 
+struct Owned {
+    PyObject* p;
+    explicit Owned(PyObject* obj) : p(obj) { if (!p) throw PythonError{}; }
+    Owned(Owned&& other) noexcept : p(other.release()) {}
+    static Owned borrow(PyObject* obj) { Py_INCREF(obj); return Owned(obj); }
+    Owned(const Owned&) = delete;
+    Owned& operator=(const Owned&) = delete;
+    ~Owned() { Py_XDECREF(p); }
+    PyObject* release() noexcept { return std::exchange(p, nullptr); }
+};
+
 inline PyObject* translate(PyObject* key = nullptr) noexcept {
     try { throw; }
     catch (const PythonError&) { /* keep the original Python exception */ }
@@ -119,7 +130,7 @@ template<class T> T from(PyObject* obj) {
     } else if constexpr (std::is_same_v<T, bool>) {
         if (!PyBool_Check(obj)) type_error("expected bool");
         return obj == Py_True;
-    } else if constexpr (std::is_floating_point_v<T>) {
+    } else if constexpr (std::is_floating_point_v<T> || std::is_same_v<T, _Float16>) {
         if (PyFloat_CheckExact(obj)) return static_cast<T>(PyFloat_AS_DOUBLE(obj));
         double x = PyFloat_AsDouble(obj);
         if (x == -1 && PyErr_Occurred()) throw PythonError{};
@@ -149,10 +160,10 @@ inline PyObject* to(pycpp::Int v) {
 inline PyObject* to(const std::string& s) {
     return PyUnicode_DecodeUTF8(s.data(), length(s.size()), "strict");
 }
-template<class T, std::enable_if_t<std::is_arithmetic_v<T>, int> = 0>
+template<class T, std::enable_if_t<std::is_arithmetic_v<T> || std::is_same_v<T, _Float16>, int> = 0>
 PyObject* to(T value) {
     if constexpr (std::is_same_v<T, bool>) return PyBool_FromLong(value);
-    else if constexpr (std::is_floating_point_v<T>) return PyFloat_FromDouble(value);
+    else if constexpr (std::is_floating_point_v<T> || std::is_same_v<T, _Float16>) return PyFloat_FromDouble(value);
     else if constexpr (std::numeric_limits<T>::digits <= std::numeric_limits<long>::digits)
         return PyLong_FromLong(static_cast<long>(value));
     else if constexpr (std::is_signed_v<T>) return PyLong_FromLongLong(value);

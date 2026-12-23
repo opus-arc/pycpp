@@ -12,7 +12,8 @@ from clang.cindex import AccessSpecifier as Access, CursorKind as K, RefQualifie
 INTEGERS = {'char', 'int', 'long', 'long long', 'short', 'unsigned int', 'unsigned long',
             'unsigned long long', 'unsigned short', 'signed char', 'unsigned char'}
 SCALARS = {**dict.fromkeys(INTEGERS, 'int'), 'void': 'None', 'float': 'float',
-           'double': 'float', 'long double': 'float', 'bool': 'bool', 'std::string': 'str', 'pycpp::Int': 'int'}
+           'double': 'float', 'long double': 'float', '_Float16': 'float',
+           'bool': 'bool', 'std::string': 'str', 'pycpp::Int': 'int'}
 OPERATORS = {'operator()': '__call__', 'operator[]': '__getitem__', 'operator+': '__add__',
              'operator==': '__eq__', 'operator<': '__lt__', 'operator-': '__sub__',
              'operator*':'__mul__', 'operator/':'__truediv__', 'operator<=':'__le__',
@@ -38,6 +39,8 @@ def identifier(c):
 # also decides whether the optional container conversions must be emitted.
 WIDE_STRINGS = {'wstring', 'u8string', 'u16string', 'u32string'}
 FLOATS = {'float', 'double', 'long double'}
+BUFFER_ELEMENTS = INTEGERS | {'float', 'double', '_Float16', 'std::byte',
+                              'std::complex<float>', 'std::complex<double>'}
 EXTRA_SEQUENCES = {'forward_list', 'queue', 'priority_queue', 'stack', 'valarray',
                    'multiset', 'unordered_multiset'}
 SEQUENCES = {'vector', 'list', 'deque'} | EXTRA_SEQUENCES
@@ -84,37 +87,15 @@ def value_type(t, c, *, key=False, nested=False):
         return name, SCALARS[rep]
     if tag == 'std::chrono::time_point':
         return name, part(1)
-    if tag in ('pycpp::TensorView', 'pycpp::Tensor'):
-        view = tag == 'pycpp::TensorView'
-        elem = t.get_template_argument_type(0).get_canonical()
-        base = elem.spelling.removeprefix('const ')
-        rank = re.search(r', (\d+)>$', name)
-        if rank and int(rank[1]) > 64:
-            reject(c, 'tensor rank exceeds the Python buffer limit of 64 dimensions')
-        if key:
-            reject(c, 'a tensor cannot be a Python dictionary key')
-        if view and (nested or c.kind != K.PARM_DECL or c.semantic_parent.kind == K.CONSTRUCTOR):
-            reject(c, 'TensorView is a borrowed function input. Use Tensor for owned values')
-        if not view and elem.is_const_qualified():
-            reject(c, 'use mutable elements for Tensor storage')
-        supported = (INTEGERS - {'char'}) | {'float', 'double', '_Float16',
-                                             'std::complex<float>', 'std::complex<double>'}
-        if view:
-            supported.add('__bf16')
-            if elem.is_const_qualified():
-                supported.add('bool')
-        if base not in supported:
-            reject(c, f'unsupported tensor element {elem.spelling!r}. Use a numeric dtype or uint8_t for masks')
-        if c.kind == K.PARM_DECL:
-            return name, '_TensorInput'
-        return name, 'memoryview'
     if family == 'span':
         value = t.get_template_argument_type(0)
         base = value.get_canonical().spelling.removeprefix('const ')
         if (nested or c.kind != K.PARM_DECL or c.semantic_parent.kind == K.CONSTRUCTOR
-                or not value.is_const_qualified() or base not in INTEGERS | {'float', 'double'}):
-            reject(c, 'use std::span<const T> for a numeric function input or std::vector<T> for owned data')
-        return name, f'list[{SCALARS[base]}] | memoryview'
+                or base not in BUFFER_ELEMENTS | {'__bf16'}):
+            reject(c, 'use std::span<const T> or std::span<T> for numeric inputs and std::vector<T> for owned data')
+        if value.is_const_qualified() and base in SCALARS and base != '_Float16':
+            return name, f'list[{SCALARS[base]}] | _Buffer'
+        return name, '_Buffer'
     if name == 'std::monostate':
         return name, 'None'
     if family == 'variant':
@@ -156,6 +137,14 @@ def value_type(t, c, *, key=False, nested=False):
 
 
 def convert(t, c):
+    if c.kind in (K.FUNCTION_DECL, K.CXX_METHOD) and any(
+            a.kind == K.ANNOTATE_ATTR and a.spelling == 'pycpp:buffer' for a in c.get_children()):
+        result = t.get_canonical()
+        name = result.spelling
+        elem = result.get_template_argument_type(0).spelling
+        if elem not in BUFFER_ELEMENTS or name.replace('> >', '>>') != f'std::vector<{elem}>':
+            reject(c, 'pycpp:buffer requires a numeric std::vector<T> returned by value')
+        return name, 'memoryview'
     if t.kind == TypeKind.LVALUEREFERENCE:
         t = t.get_pointee()
         if not t.is_const_qualified():
@@ -172,8 +161,6 @@ def output(t, expr):
 
 
 def argument(kind, item):
-    if kind.startswith('pycpp::TensorView<'):
-        return f'detail::TensorInput<{kind}>({item}).get()'
     if kind.startswith('std::span<'):
         return f'detail::SpanInput<{kind}>({item}).get()'
     convert = 'integer' if kind in INTEGERS else 'from'
@@ -398,12 +385,10 @@ def matches_hint(hint, item):
     if hint == 'None':
         return f'({item} == Py_None)'
     base = hint.split('[')[0]
-    if base == '_TensorInput':
-        return f'detail::tensor_input({item})'
     check = {'int':'PyLong_Check', 'str':'PyUnicode_Check', 'float':'PyFloat_Check',
              'bool':'PyBool_Check', 'list':'PyList_Check', '_List':'PyList_Check',
              'dict':'PyDict_Check', 'tuple':'PyTuple_Check', 'set':'PyAnySet_Check',
-             'memoryview':'PyObject_CheckBuffer', 'complex':'PyComplex_Check'}.get(base)
+             '_Buffer':'detail::span_input', 'complex':'PyComplex_Check'}.get(base)
     if base in VALUES:
         return f'(reinterpret_cast<PyObject*>(Py_TYPE({item})) == detail::ValueScope::type({VALUES[base][0]}))'
     if check:
@@ -442,13 +427,12 @@ def invocation(m, items, owner, constructor):
         if isinstance(kind, Lookup):
             params.append(f'{kind.cpp}::resolve(self, {item})')
             continue
-        if kind.startswith(('std::span<', 'pycpp::TensorView<')):
+        if kind.startswith('std::span<'):
             # Keep the buffer export (or converted storage) through the call,
             # including all conversions before checking borrowed node keys.
             if d:
-                reject(m.source, 'borrowed inputs require an explicit argument')
-            guard = 'SpanInput' if kind.startswith('std::span<') else 'TensorInput'
-            prefix.append(f'detail::{guard}<{kind}> input{i}({item});')
+                reject(m.source, 'span inputs require an explicit argument')
+            prefix.append(f'detail::SpanInput<{kind}> input{i}({item});')
             params.append(f'input{i}.get()')
             continue
         value = argument(kind, item)
@@ -470,6 +454,8 @@ def invocation(m, items, owner, constructor):
         body = f'return {m.result.cpp}::from_pointer(self, {expr});'
     elif isinstance(m.result, Member):
         body = f'return detail::member_{m.result.index}(self, {expr});'
+    elif m.hint == 'memoryview':
+        body = f'return detail::vector_buffer({expr});'
     else:
         body = expr+'; Py_RETURN_NONE;' if m.result == 'void' else output(m.source.result_type, expr)
     return ' '.join([*prefix, body])
@@ -992,17 +978,13 @@ def emit(classes, functions, refs, members):
         code.append(wrapper)
         methods.append(entry)
     stub = '\n'.join(stubs)
-    if '_TensorInput' in stub:
-        stub = '''from array import array as _Array
-from typing import Protocol as _Protocol, Sequence as _Sequence
-
-class _Shaped(_Protocol):
-    @property
-    def shape(self) -> _Sequence[int]: ...
-
-_TensorInput = memoryview | _Array | bytes | bytearray | _Shaped
-
-''' + stub
+    if '_Buffer' in stub:
+        stub = ('import sys as _sys\n'
+                'if _sys.version_info >= (3, 12):\n'
+                '    from collections.abc import Buffer as _Buffer\n'
+                'else:\n'
+                '    from array import array as _Array\n'
+                '    _Buffer = memoryview | _Array | bytes | bytearray\n' + stub)
     if '_ClassVar[' in stub:
         stub = 'from typing import ClassVar as _ClassVar\n' + stub
     if '(_Enum)' in stub:
@@ -1017,14 +999,12 @@ _TensorInput = memoryview | _Array | bytes | bytearray | _Shaped
         stub = 'from typing import Iterator as _Iterator\n\n' + stub
     methods.append('{nullptr, nullptr, 0, nullptr}')
     support = Path(__file__).with_suffix('.hpp').read_text()
-    signatures = ' '.join(used)
-    families = set(re.findall(r'\bstd::(\w+)', signatures))
-    tensors = 'pycpp::Tensor<' in signatures or 'pycpp::TensorView<' in signatures
-    if tensors or families & {'vector', 'span'}:
+    families = set(re.findall(r'\bstd::(\w+)', ' '.join(used)))
+    if families & {'vector', 'span', 'array'}:
         support += Path(__file__).with_name('bulk.hpp').read_text()
-    if tensors or VALUES or families & (EXTENDED | ADAPTORS | WIDE_STRINGS | {'filesystem'}):
+    if VALUES or families & (EXTENDED | ADAPTORS | WIDE_STRINGS | {'filesystem'}):
         support += Path(__file__).with_name('containers.hpp').read_text()
-    if 'complex' in families and ('vector' in families or tensors):
+    if 'complex' in families and families & {'vector', 'span', 'array'}:
         support += '''
 namespace pycpp_detail {
 template<> inline constexpr const char* buffer_format<std::complex<float>> = "Zf";
@@ -1033,8 +1013,8 @@ template<> inline constexpr const char* buffer_format<std::complex<double>> = "Z
 '''
     if 'span' in families:
         support += Path(__file__).with_name('span.hpp').read_text()
-    if tensors:
-        support += Path(__file__).with_name('tensor.hpp').read_text()
+    if any('detail::vector_buffer(' in part for part in code):
+        support += Path(__file__).with_name('vector_buffer.hpp').read_text()
     if 'chrono' in families:
         support += Path(__file__).with_name('science.hpp').read_text()
     if families & (WIDE_STRINGS | {'filesystem'}):

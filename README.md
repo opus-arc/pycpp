@@ -12,15 +12,12 @@ pycpp init example
 
 Use a trusted project with your usual Python environment active. PyCpp uses a private Homebrew environment for generation. It does not install Python dependencies into your project. The first init installs the PyCharm integration for your account. Restart PyCharm once if it is already running. If you use a custom location, set `PYCPP_PYCHARM` to the path of PyCharm.app and optionally `PYCPP_PLUGINS` to the IDE plugins directory. Use `pycpp init --no-ide` for terminal-only development.
 
-For CPU training, [borrow a multidimensional tensor](NATIVE.md#training-tensors)
-with `pycpp::TensorView<const float, 4>`, update optimizer state in place with
-`pycpp::TensorView<float, 2>`, or return a `pycpp::Tensor<float, 3>` as a
-typed Python memoryview. The [training example](examples/training/check.py)
-compares C++ gradients, AdamW updates and causal attention against PyTorch.
-
-See [numeric tables and buffers](NATIVE.md#numeric-tables-and-buffers) for
-nested dictionaries, fixed-width matrices, complex arrays and read-only
-C++20 spans. Existing projects can refresh generated files with
+For [large inputs and results](NATIVE.md#large-inputs-and-results), borrow
+contiguous Python storage with `std::span<const T>`, write into it with
+`std::span<T>`, or return a `std::vector<T>` as a typed memoryview. Your
+C++ code defines the data layout and operations. See [numeric tables and
+buffers](NATIVE.md#numeric-tables-and-buffers) for nested maps, fixed-width
+rows and complex arrays. Existing projects can refresh generated files with
 `pycpp init example` or `pycpp init` for the classic layout.
 
 ## Named packages
@@ -157,8 +154,8 @@ assert counter.value() == 191
 ```
 
 PyCpp 1.5 supports keyword arguments, overloads, public fields and nested
-STL containers in the same binding. For a single training call, see
-[bulk conversion](NATIVE.md#measuring-one-training-call) for numeric inputs and
+STL containers in the same binding. See
+[bulk conversion](NATIVE.md#measuring-one-bulk-call) for numeric inputs and
 [borrowed objects](NATIVE.md#borrowed-objects) for nodes that can be deleted.
 
 See [fields and value types](NATIVE.md#fields-and-value-types) for public data,

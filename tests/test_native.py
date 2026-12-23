@@ -94,7 +94,7 @@ struct Table {
 #include <numeric>
 #include <span>
 using namespace std;
-using Points = pycpp::Matrix<float, 3>;
+using Points = std::vector<std::array<float, 3>>;
 inline Points points(Points x) { return x; }
 inline vector<vector<double>> grid(vector<vector<double>> x) { return x; }
 inline vector<complex<double>> fft(vector<complex<double>> x) { return x; }
@@ -161,10 +161,144 @@ public:
                 assert cpp.fft(z) == z.tolist()
                 assert cpp.bands(z.astype('F').reshape(1, 2)) == [tuple(z)]
         """)
-        for decl in ('std::span<int> x', 'std::span<const int> output()',
+        for decl in ('std::span<bool> x', 'std::span<const int> output()',
                      'struct Bad { Bad(std::span<const int> x); }'):
             self.h.write_text('#include <span>\n' + (('void input('+decl+')') if decl.endswith(' x') else decl) + ';')
             self.assertIn('span<const T>', self.cmd(CLI, 'sync', fail=True))
+
+    def test_span_and_vector_buffers(self):
+        self.h.write_text("""
+#include <array>
+#include <complex>
+#include <cstdint>
+#include <span>
+#include <vector>
+#include <stdexcept>
+using namespace std;
+inline uintptr_t address(span<const float> x) { return reinterpret_cast<uintptr_t>(x.data()); }
+inline size_t count(span<const float> x) { return x.size(); }
+inline void put(span<float, 4> x, float v) { x[2] = v; }
+inline void fail(span<float> x) { throw invalid_argument("fail"); }
+inline void write_byte(span<byte> x) { if (!x.empty()) x.front() = byte{0xff}; }
+inline bool mask(span<const uint8_t, 1> x) { return x[0] != 0; }
+inline array<size_t, 3> dims(array<size_t, 3> x) { return x; }
+inline vector<uint16_t> ids(vector<uint16_t> x) { return x; }
+inline uintptr_t token(span<const uint64_t> x) { return reinterpret_cast<uintptr_t>(x.data()); }
+inline float half_value(span<const _Float16, 1> x) { return x[0]; }
+inline void write_half(span<_Float16, 1> x) { x[0] = 0.75f; }
+inline float brain(span<const __bf16, 1> x) { return x[0]; }
+inline complex<float> first(span<const complex<float>, 1> x) { return x[0]; }
+inline vector<float> regular(vector<float> x) { return x; }
+[[clang::annotate("pycpp:buffer")]]
+inline vector<_Float16> halves(vector<_Float16> x) { return x; }
+[[clang::annotate("pycpp:buffer")]]
+inline vector<complex<double>> signal(vector<complex<double>> x) { return x; }
+class Source {
+    uintptr_t last_ = 0;
+public:
+    uintptr_t last() const { return last_; }
+    [[clang::annotate("pycpp:buffer")]]
+    vector<float> take(vector<float> x) {
+        last_ = reinterpret_cast<uintptr_t>(x.data());
+        return x;
+    }
+};
+""")
+        self.check("""
+            from array import array
+            import ctypes, gc, unittest
+            raises = unittest.TestCase().assertRaises
+            a = array('f', [1., 2., 3., 4.])
+            m = memoryview(a).cast('B').cast('f', (2, 2))
+            assert cpp.address(m.toreadonly()) == a.buffer_info()[0] and cpp.count(m) == 4
+            cpp.put(m, 7.)
+            assert a[2] == 7. and cpp.count([]) == 0
+            f = (ctypes.c_float * 4)(1, 2, 3, 4)
+            assert cpp.address(f) == ctypes.addressof(f)
+            cpp.put(f, -2)
+            assert f[2] == -2
+            with raises((BufferError, ValueError, TypeError)): cpp.put(m.toreadonly(), 0)
+            m.release()
+            for bad in (list(a), array('d', a), memoryview(a)[::-1],
+                        memoryview(bytearray(17))[1:].cast('f')):
+                with raises(TypeError): cpp.put(bad, 0)
+            with raises(ValueError): cpp.fail(a)
+            with raises(ValueError): cpp.put(array('f', [1]), 0)
+            assert a.tolist() == [1., 2., 7., 4.]
+            a.append(5.)
+            b = bytearray(b'c')
+            cpp.write_byte(b)
+            assert b == bytes([255])
+            with raises((BufferError, TypeError)): cpp.write_byte(b'c')
+            assert cpp.dims(array('Q', [3, 4, 5])) == (3, 4, 5)
+            with raises(TypeError): cpp.dims(array('Q', [1, 2]))
+            assert type(cpp.regular(a)) is list
+            src = cpp.Source()
+            empty = src.take([])
+            assert empty.shape == (0,) and empty.nbytes == 0
+            v = src.take(a)
+            assert isinstance(v, memoryview) and v.shape == (5,) and v.format == 'f'
+            assert not v.readonly and v.strides == (4,) and v.tolist() == list(a)
+            assert src.last() == ctypes.addressof(ctypes.c_float.from_buffer(v))
+            assert cpp.address(v) == src.last() != a.buffer_info()[0]
+            with raises(TypeError): type(v.obj)()
+            tail = v[1:]
+            v.release()
+            del v, src
+            gc.collect()
+            cpp.put(tail, -2.)
+            assert tail.tolist() == [2., 7., -2., 5.] and a[3] == 4.
+            assert cpp.halves([0.5, 1.]).format == 'e'
+            try:
+                import numpy as np
+            except ImportError:
+                pass
+            else:
+                x = np.arange(24, dtype='f').reshape(2, 2, 2, 3)
+                assert cpp.address(x) == x.ctypes.data and cpp.count(x) == x.size
+                assert cpp.count(np.empty((2,0), dtype='f')) == 0
+                with raises(TypeError): cpp.count(x.T)
+                with raises(TypeError): cpp.put(np.zeros((2,2), dtype='>f4'), 1.)
+                with raises(TypeError): cpp.put(np.zeros((2,2), dtype='f').T, 1.)
+                assert cpp.dims(np.arange(3, dtype='uint64')[::-1]) == (2, 1, 0)
+                ids = np.array([0, 65535, 1024], dtype='uint16')
+                assert cpp.ids(ids[::-1]) == ids[::-1].tolist()
+                for fmt in ('Q', 'L'):
+                    u = np.arange(8, dtype=fmt)
+                    assert cpp.token(u) == u.ctypes.data
+                for val in (0,1,2,255):
+                    assert cpp.mask(np.array([val], dtype='u1').view('?')) == bool(val)
+                fp = np.array([1.25], dtype='f2')
+                assert cpp.half_value(fp) == 1.25
+                cpp.write_half(fp)
+                assert fp[0] == 0.75
+                with raises(TypeError): cpp.brain(fp.view('H'))
+                half = np.arange(6, dtype='f2')[::-2]
+                np.testing.assert_array_equal(np.asarray(cpp.halves(half)), half)
+                assert cpp.first(np.array([2+1j], dtype='c8')) == 2+1j
+                z = np.array([1+2j, 3-4j], dtype='c16')
+                np.testing.assert_array_equal(np.asarray(cpp.signal(z)), z)
+                try:
+                    import torch
+                except ImportError:
+                    pass
+                else:
+                    t = torch.arange(4, dtype=torch.float32).reshape(2,2)
+                    assert cpp.address(t) == t.data_ptr()
+                    cpp.put(t, 12)
+                    assert t[1,0].item() == 12
+                    with raises(TypeError): cpp.put(t.T, 8)
+                    with raises(TypeError): cpp.address(t.requires_grad_())
+                    assert cpp.brain(torch.tensor([1.5], dtype=torch.bfloat16)) == 1.5
+                    with raises(TypeError): cpp.brain(torch.tensor([1], dtype=torch.uint16))
+        """)
+        self.assertIn('def take(self, /, x: list[float]) -> memoryview:', self.stub.read_text())
+
+    def test_buffer_requires_owned_numeric_vector(self):
+        for t in ('const std::vector<int>&', 'std::vector<bool>', 'std::vector<std::vector<int>>',
+                  'double', 'std::vector<int>*'):
+            self.h.write_text('#include <vector>\n[[clang::annotate("pycpp:buffer")]] '+t+' get();')
+            self.assertIn('numeric std::vector<T> returned by value', self.cmd(CLI, 'sync', fail=True))
 
     def test_time_and_text(self):
         self.h.write_text("""
@@ -307,7 +441,9 @@ inline std::vector<std::pair<int,int>> pairs(std::vector<std::pair<int,int>> x) 
                     x = np.array(values, dtype=dtype)
                     assert cpp.ids(x) == values and cpp.ids(x[::2]) == values[::2]
                 with raises(OverflowError): cpp.ids(np.array([2**31], dtype=np.int64))
-                with raises(TypeError): cpp.keys(np.array([7], dtype=np.uint32))
+                u = np.array([0, 7, 2**32-1], dtype=np.uint32)
+                assert cpp.keys(u) == u.tolist() and cpp.keys(u[::-1]) == u[::-1].tolist()
+                with raises(TypeError): cpp.keys(np.array([7], dtype=np.int32))
                 class Reversed(np.ndarray):
                     def __iter__(self): return iter(self.tolist()[::-1])
                 assert cpp.ids(np.array(values).view(Reversed)) == values[::-1]

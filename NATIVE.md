@@ -102,7 +102,7 @@ resolves C++ type aliases and emits the complete Python type in the stub.
 | Signed and unsigned integers through `long long`, including `char` | `int` within the C++ range |
 | `pycpp::Int` | Exact Python `int` |
 | `bool`, `std::string` | `bool`, UTF-8 `str` |
-| `float`, `double`, `long double` | `float` at Python double precision |
+| `_Float16` (Apple Clang), `float`, `double`, `long double` | Python `float` with the rounding of the C++ value |
 | `std::complex<T>` with a floating-point component | `complex` |
 | `std::vector<T>`, `std::list<T>`, `std::deque<T>` | `list[T]` |
 | `std::pair<A,B>`, `std::tuple<Ts...>` | A tuple of the declared length |
@@ -168,7 +168,8 @@ inline Positions index_pairs(Positions data) { return data; }
 inline vector<map<int, vector<double>>> weights(vector<map<int, vector<double>>> data) {
     return data;
 }
-inline pycpp::Matrix<float, 3> points(pycpp::Matrix<float, 3> xyz) { return xyz; }
+using Points = vector<std::array<float, 3>>;
+inline Points points(Points xyz) { return xyz; }
 inline double total(std::span<const double> data) {
     return std::accumulate(data.begin(), data.end(), 0.0);
 }
@@ -190,14 +191,9 @@ assert example.total(array('d', [1.25, 2.5])) == 3.75
   of a returned matrix is a tuple. Use `vector<vector<T>>` for ragged rows.
 - A matching C-contiguous, native-endian two-dimensional buffer can populate
   `vector<array<T, N>>` in one copy and `vector<vector<T>>` in row copies.
-  Matching complex64 and complex128 NumPy buffers work for float and double
-  complex vectors. NumPy stays optional.
-- C++20 `std::span<const T>` and `std::span<const T, N>` take numeric inputs.
-  A matching, aligned, contiguous one-dimensional buffer is borrowed for the
-  call. Other inputs, including ordinary lists, use checked vector conversion.
-  Never retain the span or its pointers. Keep the backing storage unchanged
-  during the call. Use owned vectors for fields, constructor arguments and results.
-  C++17 supports the owning forms.
+  Matching NumPy slices, including reversed rows, can be copied directly
+  into vectors and fixed arrays. This also works for unsigned integers of the
+  same width, float16, complex64 and complex128. NumPy stays optional.
 - `std::chrono::duration<Rep, Period>` maps to an integer or float count in
   its declared unit. A `time_point` uses the duration count relative to its
   clock's epoch. Integer nanoseconds stay exact. No clock conversion occurs.
@@ -205,108 +201,66 @@ assert example.total(array('d', [1.25, 2.5])) == 3.75
   map to `str` using strict Unicode conversion. `std::filesystem::path` accepts
   Python filesystem paths, including `pathlib.Path`, and returns `str`.
 
-### Training tensors
+### Large inputs and results
 
-Choose the ownership rule in the C++ signature. Existing vector and map
-bindings still produce Python lists and dictionaries. The tensor interfaces
-work with C++17 and C++20. They require the generated support header.
-
-| C++ declaration | Python boundary | Typical use |
-|---|---|---|
-| `pycpp::TensorView<const int64_t, 2>` | Borrow a typed buffer for one call | Token IDs, batch × time |
-| `pycpp::TensorView<const float, 4>` | Borrow strided data, including transposes | Attention, batch × heads × time × width |
-| `pycpp::TensorView<float, 2>` | Borrow writable, non-overlapping elements | Parameters and AdamW moments |
-| `pycpp::Tensor<float, 3>` argument | Copy into owned C-order storage | Input retained by a C++ model |
-| `pycpp::Tensor<float, 3>` result | Move the allocation into a Python memoryview | Activations, predictions or gradients |
+Choose storage and ownership in your C++ signature. The examples below
+need only standard C++ headers. You can use them in free functions and
+public methods of your own class.
 
 ```cpp
-// Named package. For the classic layout include "tools/pycpp.hpp".
-#include "_pycpp/pycpp.hpp"
+#include <span>
+#include <vector>
 
-inline void scale(pycpp::TensorView<float, 2> x, float gain) {
-    pycpp::gil_scoped_release release;
-    for (size_t i = 0; i < x.shape()[0]; ++i)
-        for (size_t j = 0; j < x.shape()[1]; ++j)
-            x(i,j) *= gain;
-}
+inline float first(std::span<const float> x) { return x.empty() ? 0 : x.front(); }
+inline void put(std::span<float> out, float v) { if (!out.empty()) out.front() = v; }
 
-inline pycpp::Tensor<float, 2> transpose(pycpp::TensorView<const float, 2> x) {
-    pycpp::Tensor<float, 2> y({x.shape()[1], x.shape()[0]});
-    for (size_t i = 0; i < x.shape()[0]; ++i)
-        for (size_t j = 0; j < x.shape()[1]; ++j)
-            y(j,i) = x(i,j);
-    return y;
-}
+[[clang::annotate("pycpp:buffer")]]
+inline std::vector<float> snapshot(std::vector<float> x) { return x; }
 ```
 
 ```python
+from array import array
 import example
-import numpy as np
 
-x = np.arange(12, dtype=np.float32).reshape(3, 4)
-example.scale(x[:, ::2], 0.5)      # Updates x in place.
-view = example.transpose(x[::-1])
-y = np.asarray(view)               # Shares the returned C++ allocation.
-np.testing.assert_array_equal(y, x[::-1].T)
+data = array('f', [1, 2, 3])
+assert example.first(data) == 1
+example.put(data, 7)
+assert data[0] == 7
+result = example.snapshot(data)
+assert result.format == 'f' and result.tolist() == [7, 2, 3]
 ```
 
-**Inputs.** PyCpp pins a [Python buffer](https://docs.python.org/3/c-api/buffer.html)
-until the call finishes. Pass a NumPy array, an array.array, a typed
-memoryview or another direct exporter. For a dense CPU PyTorch tensor without
-autograd, PyCpp uses [Tensor.numpy()](https://docs.pytorch.org/docs/stable/generated/torch.Tensor.numpy.html)
-with its default sharing behavior. This path requires NumPy. No device copy,
-implicit detach or dtype cast is performed. Keep using vectors for Python lists.
+- **Borrow for one call** with C++20 `std::span<const T>`. A matching,
+  aligned, native-endian C-contiguous buffer of any rank is passed as a flat
+  sequence. Pass dimensions separately, for example with
+  `std::array<std::size_t, 3>`. A fixed extent checks the total element count.
+  The original read-only integer, float and double spans also accept 1-D
+  sequences through checked conversion, which can allocate.
+- **Write directly** with `std::span<T>`. A writable span requires matching
+  storage. Lists, read-only buffers, transposes with non-contiguous storage,
+  unaligned pointers and mismatched dtypes are rejected. Writes are visible
+  immediately, including writes before an exception. Never keep a borrowed
+  pointer or span after the call. Avoid concurrent mutation or resizing.
+- **Keep a private copy** with `std::vector<T>` or `std::array<T, N>`.
+  These work in constructors and fields, and with C++17. A vector normally
+  returns a Python list. Add `[[clang::annotate("pycpp:buffer")]]` to a
+  function returning a numeric vector by value to move its allocation into
+  a writable 1-D Python [memoryview](https://docs.python.org/3/c-api/memoryview.html).
+  The example copies the input once and moves the result. Slices keep the
+  allocation alive. With NumPy, `np.asarray(result)` shares that storage.
+  References, nested vectors and `vector<bool>` cannot use the annotation.
 
-- Match the rank and native dtype exactly. Supported elements include signed
-  and unsigned 8/16/32/64-bit integers, `pycpp::float16_t`, float, double and
-  complex float and double. Rank zero represents a scalar.
-- Use `TensorView<const bool, N>` for boolean masks and uint8_t for owned
-  masks. Boolean view indexing treats every nonzero byte as true. Its
-  `data()` exposes the underlying unsigned bytes.
-  On Apple Silicon, `TensorView<const pycpp::bfloat16_t, N>` and its
-  writable form accept CPU PyTorch BF16 tensors. Convert BF16 results to
-  float in C++ when returning owned storage.
-- Strides are in elements. Read-only inputs can use negative or zero strides.
-  Writable views require a layout PyCpp can prove has no internal overlap.
-  Separate mutable arguments must have disjoint storage unless the kernel
-  explicitly handles aliasing. Misaligned storage and fractional element
-  strides are rejected.
-- Check `is_contiguous()` before indexing `data()` as a flat array. For a
-  transpose or slice use `x(i,j)` or `x.strides()`. Use `x.at(i,j)` when
-  indices need bounds checks. Validate shape relationships between inputs
-  before starting a kernel.
+Use matching signed or unsigned 8/16/32/64-bit integers, `float`, `double`,
+`std::byte`, `std::complex<float>`, `std::complex<double>` or Apple Clang
+`_Float16`. A boolean mask can be read through `std::span<const uint8_t>`
+by testing each byte for nonzero. Python's memoryview indexing support
+depends on the format. NumPy can interpret half and complex formats.
 
-**Lifetime.** Never save a borrowed view or pointer after the call. PyCpp
-rejects views as exported results, fields, constructor arguments or nested
-values. For long-lived training state, accept an owning tensor once and move
-it into a C++ class. A returned tensor reference or field is a snapshot.
-An owned tensor can also adopt an existing vector with
-`pycpp::Tensor<float, 2>({rows, cols}, std::move(values))`. A shape mismatch
-raises ValueError. Returning tensors by value in a pair, tuple, vector or
-map also transfers their storage. Slices keep the exporter alive.
-Use `torch.from_numpy(np.asarray(view))` to share a compatible result with
-CPU PyTorch. These calls do not build a PyTorch autograd graph.
-
-**Long calls.** Create `pycpp::gil_scoped_release` once inside a pure C++
-region entered with the GIL held. Its destructor restores the thread state
-on return or exception. Keep Python API calls and Python-backed handles like
-`pycpp::Int` outside this region. Prevent concurrent writes, resizing and
-reuse of the same mutable model while a kernel runs. The guard lets other
-Python threads run and does not parallelize a kernel on its own.
-
-**Verification.** From a disposable copy of [examples/training](examples/training),
-run `pycpp init --adopt --no-ide` with NumPy and PyTorch in the active
-environment, then `python check.py`. The fixture freezes embeddings, applies
-layer normalization, trains one linear projection for three steps and checks
-the loss, gradients, parameters and both moments. A separate test uses
-interleaved Q/K/V views. These small reference loops test data exchange.
-
-For single-call measurements run `python benchmarks/tensors.py` in the
-repository. Add `--baseline /absolute/path/to/previous/pycpp` to rebuild the
-original vector signatures with another version. The first three rows use
-the same signatures on each side. The final two switch from list results
-to a memoryview or in-place updates. Timings exclude compilation, imports,
-input preparation and validation.
+Spans also accept compatible contiguous CPU PyTorch inputs through
+[`numpy()`](https://docs.pytorch.org/docs/stable/generated/torch.Tensor.numpy.html)
+when NumPy is installed. There is no automatic device transfer or gradient
+detachment. Use `std::span<const __bf16>` or `std::span<__bf16>` for
+`torch.bfloat16`. Raw uint16 arrays lack the required dtype information.
 
 ### Queues and repeated keys
 
@@ -612,7 +566,7 @@ Set `target_compile_definitions(_native PRIVATE PYCPP_PORTABLE_LONG=1)` in
 `cpp/tools/options.cmake` to test the fallback on the same interpreter.
 
 
-### Measuring one training call
+### Measuring one bulk call
 
 Use the bulk benchmark to measure a single call per sample. Each build uses
 the same C++ definitions. The runner alternates builds in randomized order,
@@ -637,5 +591,5 @@ A conversion hook, subclass or unsupported element shape takes the snapshot
 path. Compatible 1-D, contiguous, native-format buffers from memoryview,
 bytes, bytearray, array.array and NumPy arrays can populate numeric vectors
 without creating a Python object for every input element. The vector owns
-its storage. No Python buffer is retained after conversion. A returned
-`std::vector<int>` still becomes an independent Python list of integers.
+its storage. No Python buffer is retained after conversion. By default a
+returned `std::vector<int>` becomes an independent Python list of integers.

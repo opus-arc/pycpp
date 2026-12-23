@@ -154,6 +154,7 @@ RUNTIME_SHARED = '5195a07030d2545f6912b7ebe3a8a3a107f10ad95751aa337df1f2672cb900
 RUNTIME_LOCAL = 'b4fbb7b048a953a6a979488551cd8fc60d43da2f8c895bb500270721dc9a8083'
 RUNTIME_148 = '92a30cabae37b04aedd141f9cedef5a03c2e8d6bf49f58166f444d3785e85a45'
 HEADER_LOCAL_1 = '44dbbbe6eda74c4c5358bd4a706635976d57e5da2fa13c1390646585730cd30c'
+HEADER_170 = '0936d6169511df9c0d85815b3bc4c69cf12b52eaf1236b0043f1f91df75edab2'
 HEADER_161 = '6ee6db7897f276586174527a9c2ccfcc65e8132cf7d4447866fda8aa06df2d2d'
 HEADER_160 = '05266c05a3a4989aa2d639443c6788984b4f8c286ba6ded69f70f0ca3e009c59'
 HEADER_150 = '6a0b6f0ff488fab1149934d4475da318f01def1523c762d56d83a0455c48a861'
@@ -202,7 +203,7 @@ def managed_file(path):
     sha = digest(path)
     return (sha == digest(template(path.name))
             or (path.name == 'pycpp.hpp' and sha in (
-                HEADER_148, HEADER_150, HEADER_160, HEADER_161, HEADER_LOCAL_1))
+                HEADER_148, HEADER_150, HEADER_160, HEADER_161, HEADER_170, HEADER_LOCAL_1))
             or (path.name == 'CMakeLists.txt' and sha in (OLD_CMAKE, CMAKE_131))
             or (path.name == 'runtime.py' and sha in (
                 OLD_RUNTIME, RUNTIME_110, RUNTIME_120, RUNTIME_131, RUNTIME_148,
