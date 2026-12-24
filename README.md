@@ -235,6 +235,11 @@ You can also enter a subdirectory and run init there. The nearest PyCharm projec
 
 ## C++ editing
 
+Double-click a word in a comment or an identifier in a managed C++ file
+to select it, even when clangd offers a larger expression or declaration.
+Use **Extend Selection** to grow the selection. Triple-click still selects
+the line with PyCharm's default settings.
+
 PyCharm's **Reformat Code** action and clangd use four spaces per indent
 level by default. Pressing Enter between paired braces keeps the caret
 on the indented line inside the block, including when clangd adds a space

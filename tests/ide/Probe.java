@@ -17,6 +17,7 @@ import java.util.List;
 import com.intellij.codeInsight.completion.*;
 import com.intellij.codeInsight.lookup.*;
 import com.redhat.devtools.lsp4ij.LanguageServiceAccessor;
+import com.redhat.devtools.lsp4ij.features.selectionRange.LSPSelectionRangeSupport;
 import org.eclipse.lsp4j.Position;
 import org.eclipse.lsp4j.CompletionParams;
 import org.eclipse.lsp4j.SignatureHelpParams;
@@ -73,12 +74,55 @@ public final class Probe implements ApplicationStarter {
         for (char c: s.toCharArray()) edt(()->type(String.valueOf(c)));
     }
     void click(int line, int column) {
-        var c = editor.getContentComponent();
         var p = editor.logicalPositionToXY(new LogicalPosition(line,column));
-        for (int id : new int[]{501,502,500}) {
+        clicks(p.x+1,p.y,1);
+    }
+    void clicks(int x, int y, int count) {
+        var c = editor.getContentComponent();
+        for (int k=1; k<=count; ++k) for (int id : new int[]{501,502,500}) {
             c.dispatchEvent(new java.awt.event.MouseEvent(c,id,System.currentTimeMillis(),
-                id==501 ? 1024 : 0,p.x+1,p.y+editor.getLineHeight()/2,1,false,1));
+                id==501 ? 1024 : 0,x,y+editor.getLineHeight()/2,k,false,1));
         }
+    }
+    void wordSelection(String name) throws Exception {
+        edt(()->open(name));
+        // Without a running server the IDE already selects individual words.
+        var ready = new java.util.concurrent.atomic.AtomicBoolean();
+        for (int i=0; i<60 && !ready.get(); i++) {
+            Thread.sleep(100);
+            edt(()->{
+                var psi=PsiDocumentManager.getInstance(project).getPsiFile(editor.getDocument());
+                ready.set(psi!=null && LSPSelectionRangeSupport.isSelectionRangesAvailable(psi));
+            });
+        }
+        check(ready.get(),"clangd selection ranges unavailable for "+name);
+        edt(()->{
+            var doc=editor.getDocument();
+            long stamp=doc.getModificationStamp();
+            String text=doc.getText();
+            var selection=editor.getSelectionModel();
+            for (String word : List.of("vocab","upperLimit","vector","tokens","size","vocab_size")) {
+                int start=word.equals("size") ? text.lastIndexOf(word) : text.indexOf(word);
+                check(start>=0,word);
+                for (int i : new int[]{0,word.length()/2,word.length()-1}) {
+                    var p=editor.offsetToXY(start+i);
+                    var next=editor.offsetToXY(start+i+1);
+                    selection.removeSelection();
+                    clicks(p.x+(next.x-p.x)*(i==0?1:3)/4,p.y,2);
+                    check(word.equals(selection.getSelectedText()),
+                          "double-click "+word+" at "+i+" selected ["+selection.getSelectedText()+"]");
+                }
+            }
+            action("EditorSelectWord");
+            String more=selection.getSelectedText();
+            check(more!=null && more.contains("vocab_size") && more.length()>"vocab_size".length(),"extend selection: "+more);
+            selection.removeSelection();
+            var p=editor.offsetToXY(text.indexOf("vocab")+2);
+            clicks(p.x+1,p.y,3);
+            check((lineText(0)+"\n").equals(selection.getSelectedText()),"triple click");
+            check(stamp==doc.getModificationStamp(),"selection modified text");
+            log("WORD_SELECTION "+name+" clangd active, 18 double-clicks, extend and triple-click passed");
+        });
     }
     void snap(String label) { edt(()->state(label)); }
     void down() {edt(()->{action("EditorDown");action("EditorLineEnd");});}
@@ -321,6 +365,8 @@ public final class Probe implements ApplicationStarter {
                 lookup.hideLookup(true);
             }
         });
+        wordSelection("demo/src/select.hpp");
+        wordSelection("demo/src/select.cpp");
         edt(()->open("plain.cpp"));
         keys("void f() {\n\n");
         edt(()->{click(1,0);mark("OUTSIDE");});

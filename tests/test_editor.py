@@ -69,6 +69,12 @@ class Check {
             (project/'demo/src/probe.hpp').touch()
             (project/'demo/src/probe.cpp').touch()
             (project/'demo/src/typing.cpp').touch()
+            for suffix in ('hpp', 'cpp'):
+                (project/f'demo/src/select.{suffix}').write_text(
+                    '// 测试 vocab 索引长度：1 1 1 1 1 = 5\n'
+                    '#include <vector>\nconstexpr int upperLimit = 5;\n'
+                    'int vocab_size = upperLimit;\nstd::vector<int> tokens;\n'
+                    'inline auto length() { return tokens.size(); }\n')
             (project/'use.py').touch()
             (project/'plain.cpp').touch()
             (project/'demo/custom').mkdir()
