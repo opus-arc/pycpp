@@ -153,6 +153,179 @@ inline int pick(int x) { return -x; }
         self.assertIn('mode: Transform.Mode = Transform.Mode.Square', stub)
         self.assertIn('f: _Callable[[int, float], None]', stub)
 
+    def test_nested_values_and_output_callbacks(self):
+        self.h.write_text("""
+#include <vector>
+using Row = std::vector<double>;
+class Survey {
+public:
+    struct Report {
+        struct Count { unsigned n; };
+        enum class Unit { Total, Average };
+        Row values;
+        double score;
+        Count count;
+    };
+    enum class Scale { Single, Double };
+    enum class Order { Ascending, Descending };
+private:
+    template<bool reverse, class F>
+    static double measure(F&& f, const Row& values) {
+        auto visit = [&](const Row& input) { return f(input); };
+        double score = 0;
+        score = visit(values);
+        return reverse ? -score : score;
+    }
+public:
+    template<Scale scale = Scale::Double, Order order = Order::Ascending, class F, class G>
+    static Report report(F&& metric, G&& transform, const Row& source, double bias = 0) {
+        Row copy(source.size());
+        auto fill = [&](const Row& in, Row& out) { transform(in, out); };
+        fill(source, copy);
+        double s = measure<order == Order::Descending>(metric, copy);
+        if constexpr (scale == Scale::Double) s *= 2;
+        return {copy, s + bias, {static_cast<unsigned>(copy.size())}};
+    }
+    template<class F, class G>
+    static double compare(F&& first, G&& second, const Row& row) {
+        Row out;
+        second(row, out);
+        const double score = first(out);
+        return score;
+    }
+};
+struct Other { struct Report { int n; }; };
+inline std::vector<Survey::Report> batch(Survey::Report x) { return {x}; }
+inline Row edit(void (*fill)(const Row&, Row&), const Row& row) {
+    Row result(row.size());
+    fill(row, result);
+    return result;
+}
+""")
+        self.check("""
+            import inspect, unittest
+            raises = unittest.TestCase().assertRaises
+            S = cpp.Survey
+            assert not hasattr(cpp, 'Report') and S.Report is not cpp.Other.Report
+            assert S.Report.__qualname__ == 'Survey.Report'
+            assert S.Report.Count.__qualname__ == 'Survey.Report.Count'
+            assert S.Report.Unit.__qualname__ == 'Survey.Report.Unit'
+            assert S.Report.Unit.Total.value == 0
+            with raises(TypeError): S.Report.new_field = 1
+            r = S.Report(values=[1, 2], score=2.5, count=S.Report.Count(2))
+            assert cpp.batch(r)[0].count.n == 2
+            with raises(TypeError): cpp.batch(cpp.Other.Report(4))
+            assert list(inspect.signature(S.report).parameters)[-2:] == ['scale', 'order']
+            kept = []
+            def triple(row, out):
+                out[:] = [3*x for x in row]
+                kept.append(out)
+                row.clear()
+            x = [1, 2]
+            a = S.report(sum, triple, x)
+            kept[0].clear()
+            assert type(a) is S.Report and a.score == 18 and a.count.n == 2
+            assert x == [1, 2] and a.values == [3., 6.]
+            for scale, factor in ((S.Scale.Single,1),(S.Scale.Double,2)):
+                for order, sign in ((S.Order.Ascending,1),(S.Order.Descending,-1)):
+                    b = S.report(sum, triple, x, 0.5, scale=scale, order=order)
+                    assert b.score == factor*sign*9+0.5
+            assert S.compare(sum, triple, x) == 9
+            assert cpp.edit(triple, x) == [3., 6.]
+            assert cpp.edit(lambda v,g: g.extend([4]), []) == [4.]
+            with raises(TypeError): S.report(sum, triple, [], order=S.Scale.Single)
+            with raises(TypeError): cpp.edit(lambda v,g: [1], x)
+            with raises(TypeError): cpp.edit(lambda v,g: g.append('bad'), x)
+            error = LookupError('output')
+            def fail(v,g): raise error
+            with raises(LookupError) as state: S.report(sum, fail, x)
+            assert state.exception is error
+            def nested(v,g): g[:] = cpp.edit(triple, v)
+            assert cpp.edit(nested, x) == [3., 6.]
+        """)
+        stub = self.stub.read_text()
+        self.assertIn('    class Report:', stub)
+        self.assertIn(' -> Survey.Report:', stub)
+        self.assertIn('transform: _Callable[[list[float], list[float]], None]', stub)
+        self.assertIn('order: Survey.Order = Survey.Order.Ascending', stub)
+
+    def test_hidden_friends(self):
+        self.h.write_text("""
+#include <cmath>
+#include <stdexcept>
+struct Quantity {
+    double amount;
+    Quantity(double n, double unit = 1) : amount(n * unit) {}
+    friend Quantity operator+(Quantity a, Quantity b) { return a.amount+b.amount; }
+    friend Quantity operator-(Quantity a, Quantity b) { return a.amount-b.amount; }
+    friend Quantity operator-(Quantity a) { return -a.amount; }
+    friend Quantity operator*(Quantity a, Quantity b) { return a.amount*b.amount; }
+    friend Quantity operator/(Quantity a, Quantity b) {
+        if (!b.amount) throw std::domain_error("empty divisor");
+        return a.amount/b.amount;
+    }
+    Quantity& operator+=(const Quantity& rhs) { amount += rhs.amount; return *this; }
+    Quantity& operator-=(Quantity rhs) { amount -= rhs.amount; return *this; }
+    Quantity& operator*=(const Quantity& rhs) { amount *= rhs.amount; return *this; }
+    Quantity& operator/=(const Quantity& rhs) { return *this = *this / rhs; }
+    bool operator==(const Quantity& rhs) const { return amount == rhs.amount; }
+    friend bool operator<(const Quantity& a, const Quantity& b) { return a.amount < b.amount; }
+    friend bool operator>=(Quantity a, Quantity b) { return a.amount >= b.amount; }
+    friend Quantity pow(const Quantity& x, double n) { return std::pow(x.amount, n); }
+    friend Quantity sqrt(const Quantity& x) { return std::sqrt(x.amount); }
+    friend Quantity log(const Quantity& x) { return std::log(x.amount); }
+    friend Quantity exp(const Quantity& x) { return std::exp(x.amount); }
+    template<class F> static Quantity evaluate(F&& f, const Quantity& x) { return f(x); }
+};
+struct Mark {
+    double n;
+    explicit Mark(double amount) : n(amount) {}
+    Mark& operator+=(const Mark& rhs) { n += rhs.n; return *this; }
+    friend Mark operator+(Mark a, Mark b) { return Mark(a.n+b.n); }
+    friend Mark sqrt(const Mark& x) { return Mark(std::sqrt(x.n)); }
+};
+""")
+        self.check("""
+            import math, unittest
+            raises = unittest.TestCase().assertRaises
+            x = cpp.Quantity(2, 2)
+            y = cpp.Quantity(2)
+            assert (x+y).amount == (x+2).amount == (2+x).amount == 6
+            assert (x-y).amount == (x-2.).amount == 2 and (2-x).amount == -2
+            assert (x*y).amount == (2*x).amount == (x*2).amount == 8
+            assert (x/y).amount == (x/2).amount == 2 and (2./x).amount == 0.5
+            assert (-x).amount == -4 and cpp.sqrt(x).amount == 2
+            assert math.isclose(cpp.exp(cpp.log(x)).amount, 4)
+            assert cpp.Quantity.evaluate(lambda v: v*v+1, x).amount == 17
+            with raises(TypeError): cpp.Quantity.evaluate(lambda v: 2., x)
+            assert cpp.sqrt(cpp.Mark(9)).n == 3
+            with raises(RuntimeError): x/0
+            with raises(TypeError): cpp.sqrt(2.)
+            with raises(TypeError): cpp.Mark(1) + 1
+            with raises(TypeError): x + cpp.Mark(2)
+            assert x.__add__('x') is NotImplemented
+            assert cpp.pow(x, 2).amount == 16
+            assert x == cpp.Quantity(4) and x != 4
+            assert y < x and x >= 4 and 3.5 < x and x < 5 and 4 <= x
+            with raises(TypeError): x < cpp.Mark(1)
+            alias = x
+            x += y
+            x -= 1
+            x *= 2.0
+            x /= y
+            assert x is alias and alias.amount == 5
+            with raises(RuntimeError): x /= 0
+            with raises(TypeError): x += 'x'
+            assert x is alias and x.amount == 5
+            mark = cpp.Mark(1)
+            mark += cpp.Mark(2)
+            with raises(TypeError): mark += 1
+            assert mark.n == 3
+        """)
+        self.assertIn('def __rtruediv__(self, other: float, /)', self.stub.read_text())
+        self.assertIn("def __iadd__(self, other: 'Quantity | float', /) -> 'Quantity':", self.stub.read_text())
+        self.assertIn('def sqrt(x: Quantity) -> Quantity:', self.stub.read_text())
+
     def test_numeric_dictionaries(self):
         self.h.write_text("""
 #include "tools/pycpp.hpp"
@@ -1245,6 +1418,9 @@ class Sample { public: double eval(double x) { return affine(x); } };
                      'struct A { int f(); static int f(int x); };', 'struct A { int f(int x=1+2); };',
                      'struct A { int begin(); };', 'struct A { int* public_data; };',
                      'int use(int (*fn)(int&));', 'int use(int (*fn)(int, ...));',
+                     '#include <vector>\nint use(int (*fn)(std::vector<double>&));',
+                     '#include <vector>\nint use(void (*fn)(std::vector<int>&, int));',
+                     'struct A { struct Inner { int *ptr; }; };',
                      'int use(int (*fn)(int) noexcept);', 'int use(int (*fn)(int)) noexcept;',
                      'int use(int& (*fn)(int));', 'int use(int (*fn)(int*));',
                      'struct A { template<int N = 1> static int run(); };',

@@ -247,6 +247,15 @@ inline PyObject* iterator(PyObject* snapshot) {
     return it;
 }
 
+// Only used while installing generated types, before any user calls.
+inline PyObject* registered_type(PyObject* module, const char* name) {
+    std::string path(name);
+    auto dot = path.rfind('.');
+    if (dot == std::string::npos) return PyObject_GetAttrString(module, name);
+    Owned parent(registered_type(module, path.substr(0, dot).c_str()));
+    return PyObject_GetAttrString(parent.p, name + dot + 1);
+}
+
 // Store the native object inside its final Python type. No second allocation.
 template<class T> inline constexpr int member_slot = -1;
 template<class T> inline constexpr bool has_children = false;
@@ -326,19 +335,42 @@ template<class T> struct Box {
         return obj;
     }
     template<bool AttachModule = false>
-    static int publish(PyObject* module, const char* name, PyType_Slot* slots, vectorcallfunc construct) {
+    static int publish(PyObject* module, const char* name, PyType_Slot* slots, vectorcallfunc construct,
+                       const char* owner = nullptr) {
         static_assert(!has_children<T> || AttachModule);
         const char* base = PyModule_GetName(module);
         if (!base) return -1;
         auto path = std::string(base) + "." + name;
         unsigned flags = Py_TPFLAGS_DEFAULT;
 #ifdef Py_TPFLAGS_IMMUTABLETYPE
-        flags |= Py_TPFLAGS_IMMUTABLETYPE;
+        if (!owner) flags |= Py_TPFLAGS_IMMUTABLETYPE;
 #endif
         PyType_Spec spec{path.c_str(), sizeof(Box), 0, flags, slots};
         auto* cls = AttachModule ? PyType_FromModuleAndSpec(module, &spec, nullptr)
                                  : PyType_FromSpec(&spec);
         if (!cls) return -1;
+        if (owner) {
+            Owned child(cls);
+            Owned parent(registered_type(module, owner));
+            if (!PyType_Check(parent.p)) type_error("invalid nested type owner");
+            Owned qualname(PyUnicode_FromFormat("%s.%s", owner, name));
+            if (PyObject_SetAttrString(cls, "__qualname__", qualname.p) < 0) return -1;
+            auto* type = reinterpret_cast<PyTypeObject*>(cls);
+            // Finalize the qualified name before publishing the immutable type.
+#if PY_VERSION_HEX >= 0x030E0000
+            if (PyType_Freeze(type) < 0) return -1;
+#elif defined(Py_TPFLAGS_IMMUTABLETYPE)
+            type->tp_flags |= Py_TPFLAGS_IMMUTABLETYPE;
+            PyType_Modified(type);
+#endif
+#ifdef Py_TPFLAGS_IMMUTABLETYPE
+            type->tp_vectorcall = construct;
+#endif
+            auto* outer = reinterpret_cast<PyTypeObject*>(parent.p);
+            if (PyDict_SetItemString(outer->tp_dict, name, cls) < 0) return -1;
+            PyType_Modified(outer);
+            return 0;
+        }
 #ifdef Py_TPFLAGS_IMMUTABLETYPE
         // Our final immutable types have a fixed tp_new and no custom tp_init.
         reinterpret_cast<PyTypeObject*>(cls)->tp_vectorcall = construct;
@@ -413,7 +445,7 @@ struct StaticField {
         if (!field) return -1;
         field->read=read;
         field->name=name;
-        auto* target=reinterpret_cast<PyTypeObject*>(PyObject_GetAttrString(module, cls));
+        auto* target=reinterpret_cast<PyTypeObject*>(registered_type(module, cls));
         if (!target) { Py_DECREF(field); return -1; }
         int rc=PyDict_SetItemString(target->tp_dict,name,reinterpret_cast<PyObject*>(field));
         PyType_Modified(target);

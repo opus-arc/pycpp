@@ -121,7 +121,7 @@ def generate(pkg):
                     and exported(c.location.file.name)]
     members = native.member_results(declarations, refs)
     native.discover_values(declarations, refs)
-    overloads = {}
+    overloads, friends = {}, {}
     for c in declarations:
         # Clang already resolves aliases in every parameter and result type.
         if c.kind in (K.TYPE_ALIAS_DECL, K.TYPE_ALIAS_TEMPLATE_DECL, K.TYPEDEF_DECL,
@@ -131,7 +131,7 @@ def generate(pkg):
             fail(c.location, f'overload or duplicate {c.spelling!r}, use distinct names')
         names.add(c.spelling)
         if c.kind in (K.CLASS_DECL, K.STRUCT_DECL):
-            classes.append(native.render(c, names, refs, members))
+            classes.append(native.render(c, names, refs, members, friends))
         elif c.kind == K.ENUM_DECL:
             classes.append(native.enumeration(c))
         elif c.kind == K.FUNCTION_DECL and not c.type.is_function_variadic():
@@ -147,6 +147,14 @@ def generate(pkg):
             overloads.setdefault(c.spelling,[]).append(c)
         else:
             fail(c.location, f'unsupported declaration {c.displayname!r} ({c.kind.name})')
+    # Inline friends are free functions but Clang lists them inside the
+    # defining class. Avoid duplicating an explicit namespace declaration.
+    for c in friends.values():
+        if c.spelling in names and c.spelling not in overloads:
+            fail(c.location, f'duplicate {c.spelling!r}, use distinct names')
+        group = overloads.setdefault(c.spelling, [])
+        if not any(f.get_usr() == c.get_usr() for f in group):
+            group.append(c)
     functions.extend(native.function(group) for group in overloads.values())
     stub, binding = native.emit(classes, functions, refs, members)
     source = BRIDGE_HEADER if bridge else 'api.hpp'

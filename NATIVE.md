@@ -34,19 +34,27 @@ PyCpp passes its native address directly.
 Use callbacks only within the enclosing call, on its original thread with the
 GIL held. Do not store these pointers. Allow exceptions to unwind to the
 binding so Python receives the original exception. Parameters can be supported
-values or const references. Return a value or `void`. Variadic and `noexcept`
-callbacks are excluded.
+values or const references. A `void` callback can also take a final writable
+numeric vector reference. For `void(const Row&, Row&)`, write a Python
+function such as `def fill(x, out): out[:] = [2*v for v in x]`. Mutate the
+output list and return `None`. PyCpp copies the updated elements back to the
+C++ vector after a successful call. Rebinding the Python variable `out`
+leaves the original list unchanged. Variadic and `noexcept` callbacks are excluded.
 
 Public nested scoped enums keep their class name in Python. A static method
-template with one defaulted scoped enum parameter exposes that selector after
-the ordinary parameters. PyCpp compiles one specialization per distinct value.
-The template can also take a trailing type parameter for a forwarded callback
-such as `template<Mode mode = Mode::Raw, typename F>` with `F&& score`.
-Use a consistent argument signature in every direct call. Declare a matching
-function pointer alias in the class or initialize a numeric local directly
-from the callback, for example `const double result = score(row);`.
-PyCpp also follows a callback forwarded to another unambiguous static
-method template in the same class, including through `std::forward`.
+template can take defaulted scoped enum parameters followed by deduced
+callable types, for example `template<Mode mode = Mode::Raw, class F, class G>`
+with `F&& score` and `G&& fill`. Either group may be omitted. Selectors appear
+after ordinary arguments in Python. PyCpp compiles one specialization per
+distinct combination and selects it once per call.
+
+Use a consistent signature for each callable. Supply a function pointer alias
+or use a typed initialization, assignment or direct return to establish the
+result type. For example, `const double result = score(row);` establishes a
+numeric result. A standalone `fill(input, output);` on a const numeric vector
+and a writable numeric vector infers an output callback. PyCpp follows forwarding
+to an unambiguous method template in the same class and recognizes a callback
+returned from a local lambda whose result is assigned to a typed variable.
 
 ```cpp
 #include <vector>
@@ -87,6 +95,7 @@ The type owns its C++ value in place. There is no Python method forwarding layer
 | `void erase(key)` with a getter | `del c[key]` |
 | `std::string str()`, `std::string repr()` | `str(c)`, `repr(c)` |
 | Same-type arithmetic operators | `c + other`, `c - other`, `c * other`, `c / other` |
+| Compound assignment members returning `C&` | `c += other`, `c -= other`, `c *= other`, `c /= other` preserve object identity |
 | `bool operator==(const C& rhs) const`, `bool operator<(const C& rhs) const` | equality and ordering between instances of the same class |
 | `operator()` | `c(x)` |
 | `begin()` and `end()`, otherwise a sequence-returning `keys()` or `values()` | `iter(c)` over a snapshot |
@@ -96,6 +105,13 @@ Named methods remain callable except for the iterator pair, which only generates
 and simple literal defaults. The dedicated single-`pycpp::Int` handle path and Python
 protocol slots keep positional arguments. Operator operands use the same class by
 value or const reference. Equality disables identity hashing.
+
+Public friend operators on the enclosing type also support arithmetic,
+comparisons and unary signs. A single implicit numeric constructor enables
+mixed arithmetic and comparisons in both orders, including `3 - x` and
+`x < 2.0`, and numeric operands for compound assignment. Inline
+named friends taking the enclosing type are available as free functions such
+as `cpp.sin(x)`. The generated call uses C++ argument-dependent lookup.
 
 ### Fields and value types
 
@@ -132,6 +148,8 @@ A static data member has a class-level getter. Write mutable static data through
 storage. Define static members in C++ or use `inline static`. Private fields stay hidden.
 
 Simple exported, copyable `struct` values work in arguments, results and nested containers.
+Public nested value structs retain their enclosing class in Python. For example,
+`Survey::Report` is available as `cpp.Survey.Report` and has its own typed fields.
 A plain aggregate with public fields supports the default and all-field constructors.
 Use named parameters for other constructors. Values must be safe to copy. Raw pointers,
 reference fields, volatile storage and mutable object keys are excluded. A scoped

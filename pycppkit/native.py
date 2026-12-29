@@ -8,7 +8,7 @@ import math
 import re
 from pathlib import Path
 
-from clang.cindex import (AccessSpecifier as Access, CursorKind as K, ExceptionSpecificationKind,
+from clang.cindex import (AccessSpecifier as Access, BinaryOperator, CursorKind as K, ExceptionSpecificationKind,
                           RefQualifierKind, TokenKind, TypeKind, conf)
 
 INTEGERS = {'char', 'int', 'long', 'long long', 'short', 'unsigned int', 'unsigned long',
@@ -23,6 +23,10 @@ OPERATORS = {'operator()': '__call__', 'operator[]': '__getitem__', 'operator+':
 ARITHMETIC = {'__add__':('add','+'), '__sub__':('subtract','-'),
               '__mul__':('multiply','*'), '__truediv__':('true_divide','/')}
 BINARY = set(OPERATORS.values()) - {'__getitem__','__call__'}
+INPLACE = {'__i'+op[2:]: ('inplace_'+slot, symbol+'=')
+           for op, (slot, symbol) in ARITHMETIC.items()}
+OPERATORS.update({'operator'+symbol: op for op, (_, symbol) in INPLACE.items()})
+UNARY = {'__neg__': ('negative', '-'), '__pos__': ('positive', '+')}
 
 
 def reject(c, msg):
@@ -138,12 +142,12 @@ def value_type(t, c, *, key=False, nested=False):
     reject(c, f'unsupported type {t.spelling!r}')
 
 
-def callback_signature(p, result, parameters):
+def callback_signature(p, result, parameters, *, write_last=False):
     if p.semantic_parent.type.get_canonical().get_exception_specification_kind() != ExceptionSpecificationKind.NONE:
         reject(p, 'Python callback errors cannot propagate through noexcept')
-    if result.kind in (TypeKind.LVALUEREFERENCE, TypeKind.RVALUEREFERENCE):
+    if result and result.kind in (TypeKind.LVALUEREFERENCE, TypeKind.RVALUEREFERENCE):
         reject(p, 'callbacks must return a value or void')
-    if result.kind == TypeKind.VOID:
+    if result is None or result.kind == TypeKind.VOID:
         ret, hint = 'void', 'None'
     else:
         ret, hint = value_type(result, p, nested=True)
@@ -152,9 +156,17 @@ def callback_signature(p, result, parameters):
         kind, annotation = value_type(t, p, nested=True)
         args.append(f'const {kind} &' if ref else kind)
         hints.append(annotation)
+    if write_last:
+        args[-1] = args[-1].removeprefix('const ')
     kind = f'{ret} (*)({", ".join(args)})'
     CALLBACKS[kind] = f'{ret} ({", ".join(args)})'
     return kind, f'_Callable[[{", ".join(hints)}], {hint}]'
+
+
+def numeric_vector(t):
+    t = t.get_canonical()
+    return (t.spelling.removeprefix('const ').partition('<')[0] == 'std::vector'
+            and t.get_template_argument_type(0).get_canonical().spelling in FLOATS | INTEGERS)
 
 
 def callback_type(fn, p):
@@ -164,16 +176,21 @@ def callback_type(fn, p):
     if fn.get_exception_specification_kind() != ExceptionSpecificationKind.NONE:
         reject(p, 'Python callback errors cannot propagate through noexcept')
     parameters = []
-    for t in fn.argument_types():
+    write_last = False
+    types = list(fn.argument_types())
+    for i, t in enumerate(types):
         ref = t.kind == TypeKind.LVALUEREFERENCE
         if ref:
             t = t.get_pointee()
             if not t.is_const_qualified():
-                reject(p, 'callback parameters must be values or const references')
+                if (i+1 != len(types) or fn.get_result().kind != TypeKind.VOID
+                        or t.is_volatile_qualified() or not numeric_vector(t)):
+                    reject(p, 'only void callbacks may end in a writable numeric vector reference')
+                write_last = True
         if t.kind == TypeKind.RVALUEREFERENCE:
             reject(p, 'callback parameters must be values or const references')
         parameters.append((t, ref))
-    return callback_signature(p, fn.get_result(), parameters)
+    return callback_signature(p, fn.get_result(), parameters, write_last=write_last)
 
 
 def call_target(call):
@@ -181,17 +198,41 @@ def call_target(call):
     return callee.referenced if callee else None
 
 
-def callback_calls(p, seen):
-    """Follow direct forwarding between unambiguous templates in the same class."""
+def call_sites(node, local=None):
+    """Keep expression parents. libclang's semantic parent omits assignments."""
+    for child in node.get_children():
+        if child.kind == K.CALL_EXPR:
+            yield child, node, local
+        if child.kind == K.LAMBDA_EXPR:
+            yield from call_sites(child, node if node.kind == K.VAR_DECL else child)
+        else:
+            yield from call_sites(child, local)
+
+
+def callback_calls(p, seen, method=None):
+    """Follow forwarding between templates and calls returned by a local lambda."""
     if p in seen:
         return
     seen.add(p)
-    method = p.semantic_parent
-    for call in method.walk_preorder():
-        if call.kind != K.CALL_EXPR:
-            continue
+    method = method or p.semantic_parent
+    for call, parent, local in call_sites(method):
         if call.referenced == p:
-            yield call
+            result = None
+            if parent.kind == K.VAR_DECL:
+                result = parent.type
+            elif parent.kind == K.BINARY_OPERATOR and parent.binary_operator == BinaryOperator.Assign:
+                lhs, rhs = parent.get_children()
+                if rhs == call:
+                    result = lhs.type
+            elif parent.kind == K.RETURN_STMT and local is None:
+                result = method.result_type
+            elif parent.kind == K.RETURN_STMT and local.kind == K.VAR_DECL:
+                # Only the result flows through the lambda. Its own arguments
+                # need not be the arguments passed on to the callback.
+                for _, known, _ in callback_calls(local, seen, method):
+                    if known:
+                        yield call, known, False
+            yield call, result, parent.kind == K.COMPOUND_STMT
             continue
         # Clang represents a dependent call like apply<mode>(f, x) by an
         # overload set. Resolve the declaration, never a spelling alone.
@@ -219,7 +260,8 @@ def callback_calls(p, seen):
 def forwarded_callback(p):
     """Resolve F&& from calls to this parameter, without depending on its name."""
     method = p.semantic_parent
-    calls = list(callback_calls(p, set()))
+    sites = list(callback_calls(p, set()))
+    calls = [call for call, _, _ in sites]
 
     def shape(t):
         if t.kind == TypeKind.LVALUEREFERENCE:
@@ -230,8 +272,7 @@ def forwarded_callback(p):
     if len(shapes) != 1:
         reject(p, 'expected one consistent call signature for the forwarded callback')
     args = shapes.pop()
-    results = {shape(c.semantic_parent.type): c.semantic_parent.type.get_canonical() for c in calls
-               if c.semantic_parent and c.semantic_parent.kind == K.VAR_DECL}
+    results = {shape(t): t.get_canonical() for _, t, _ in sites if t and shape(t) not in ('auto','<dependent type>')}
     # Prefer an explicit function pointer alias whose parameters match all uses.
     aliases = {}
     for child in method.semantic_parent.get_children():
@@ -246,8 +287,19 @@ def forwarded_callback(p):
             aliases[fn.spelling] = fn
     if len(aliases) == 1:
         return callback_type(next(iter(aliases.values())), p)
-    # Without an alias require an explicit result type at a direct initialization.
-    if aliases or len(results) != 1 or next(iter(results)) not in FLOATS | INTEGERS | {'bool'}:
+    # A standalone fn(const vector&, vector&) is an output callback. Do not
+    # infer mutability from a non-const argument to a value-producing call.
+    if not aliases and len(args)==2 and all(standalone for _, _, standalone in sites):
+        for call in calls:
+            src, dst = call.get_arguments()
+            if (not numeric_vector(src.type) or not src.type.is_const_qualified()
+                    or not numeric_vector(dst.type) or dst.type.is_const_qualified()
+                    or dst.type.is_volatile_qualified() or dst.kind != K.DECL_REF_EXPR):
+                break
+        else:
+            return callback_signature(p, None, [(src.type, True), (dst.type, True)], write_last=True)
+    # No implicit guess from a method's name or a template parameter's spelling.
+    if aliases or len(results) != 1 or next(iter(results)) not in FLOATS | INTEGERS | {'bool'} | VALUES.keys():
         reject(p, 'cannot infer callback result. Declare a matching function pointer alias in the class')
     parameters = [(a.type.get_canonical(), a.type.get_canonical().kind == TypeKind.RECORD)
                   for a in calls[0].get_arguments()]
@@ -444,25 +496,27 @@ def discover_values(declarations, refs):
     VARIANTS.clear()
     CALLBACKS.clear()
     NATIVE_TARGETS.clear()
-    for c in declarations:
-        if c.kind in (K.CLASS_DECL, K.STRUCT_DECL) and c.is_definition():
+    def register(c):
+        if not c.is_definition():
+            return
+        if c.kind in (K.CLASS_DECL, K.STRUCT_DECL):
             for e in c.get_children():
-                if (e.kind == K.ENUM_DECL and e.access_specifier == Access.PUBLIC
-                        and e.is_definition() and e.is_scoped_enum()):
-                    name = e.type.get_canonical().spelling
-                    VALUES[name] = (len(refs), True)
-                    refs.append(name)
+                if e.kind in (K.ENUM_DECL, K.STRUCT_DECL) and e.access_specifier == Access.PUBLIC:
+                    register(e)
         enum = c.kind == K.ENUM_DECL and c.is_scoped_enum()
         if c.kind != K.STRUCT_DECL and not enum:
-            continue
-        if not c.is_definition():
-            continue
+            return
         if not enum and any(m.kind == K.FIELD_DECL and (m.access_specifier != Access.PUBLIC
                 or m.type.get_canonical().kind in (TypeKind.POINTER, TypeKind.LVALUEREFERENCE,
                                                   TypeKind.RVALUEREFERENCE)) for m in c.get_children()):
-            continue
-        VALUES[c.spelling] = (len(refs), enum)
-        refs.append(c.spelling)
+            return
+        name = c.type.get_canonical().spelling
+        VALUES[name] = (len(refs), enum)
+        refs.append(name)
+
+    for c in declarations:
+        if c.kind in (K.CLASS_DECL, K.STRUCT_DECL, K.ENUM_DECL):
+            register(c)
 
 
 def value_support():
@@ -589,15 +643,28 @@ def invocation(m, items, owner, constructor):
     if isinstance(m.result, Lookup) and m.name == m.result.name:
         return f'return {m.result.cpp}::make(self, {items[0]});'
     target = '::' if not owner else f'::{owner}::' if m.static else 'B::get(self).'
+    if not owner and hidden_friend(m.source):
+        target = ''  # Unqualified call for C++ argument-dependent lookup.
     if m.source.kind == K.FUNCTION_TEMPLATE:
-        # Select the specialization once, before entering the C++ computation.
-        option = m.args[-1][1]
-        prefix.append(f'switch ({params.pop()}) {{')
-        for key in m.template.choices:
-            value = f'::{option}::{key}'
-            expr = f'{target}{m.source.spelling}<{value}>({", ".join(params)})'
-            prefix.append(f'case {value}: {{ {call_result(m, expr)} }}')
-        prefix.append('default: detail::type_error("invalid enum template argument"); }')
+        # Choose a specialization once. Only the selected branch converts the
+        # ordinary arguments, and Clang deduces all trailing callable types.
+        selectors = m.template.choices
+        count = len(params) - len(selectors)
+
+        def specialize(selected):
+            index = len(selected)
+            if index == len(selectors):
+                expr = f'{target}{m.source.spelling}<{", ".join(selected)}>({", ".join(params[:count])})'
+                prefix.append(call_result(m, expr))
+                return
+            prefix.append(f'switch ({params[count + index]}) {{')
+            for value in selectors[index]:
+                prefix.append(f'case {value}: {{')
+                specialize([*selected, value])
+                prefix.append('}')
+            prefix.append('default: detail::type_error("invalid enum template argument"); }')
+
+        specialize([])
         return ' '.join(prefix)
     expr = f'{target}{m.source.spelling}({", ".join(params)})'
     return ' '.join([*prefix, call_result(m, expr)])
@@ -682,12 +749,21 @@ def dispatch(group, owner=None, constructor=False, call_slot=False):
     return '\n        '.join(start)
 
 
+def binding_namespace(name):
+    return f'pycpp_nested_{VALUES[name][0]}' if '::' in name else 'pycpp_bind_' + name
+
+
+def hidden_friend(c):
+    return c.kind == K.FUNCTION_DECL and c.lexical_parent.kind in (K.STRUCT_DECL, K.CLASS_DECL)
+
+
 def wrapper(owner, group):
     first = group[0]
     n = first.name
     fn = ('call_' if owner else 'pycpp_free_') + n
-    if len(group) == 1 and (not owner or first.static) and first.source.kind != K.FUNCTION_TEMPLATE:
-        wrapper_name = f'pycpp_bind_{owner}::{fn}' if owner else fn
+    if (len(group) == 1 and (not owner or first.static) and first.source.kind != K.FUNCTION_TEMPLATE
+            and not hidden_friend(first.source)):
+        wrapper_name = f'{binding_namespace(owner)}::{fn}' if owner else fn
         target = f'::{owner}::{n}' if owner else f'::{n}'
         NATIVE_TARGETS.append((first.source, wrapper_name, target))
     flag = 'METH_FASTCALL | METH_KEYWORDS'
@@ -723,10 +799,10 @@ def wrapper(owner, group):
 
 
 @dataclass
-class EnumTemplate:
+class MethodTemplate:
     params: list
-    choices: tuple
-    callback: object
+    choices: list
+    callbacks: set
 
 
 @dataclass
@@ -738,7 +814,7 @@ class Method:
     hint: str
     static: bool = False
     aggregate: bool = False
-    template: EnumTemplate | None = None
+    template: MethodTemplate | None = None
 
     @cached_property
     def defaults(self):
@@ -765,33 +841,62 @@ class Method:
 
 
 def template_parameters(m):
-    """Expose a finite, defaulted enum selector after the ordinary arguments."""
+    """Expose defaulted enum selectors and deduce forwarded callables."""
     children = list(m.get_children())
     params = [p for p in children if p.kind == K.PARM_DECL]
     options = [p for p in children if p.kind in (K.TEMPLATE_TYPE_PARAMETER,
                K.TEMPLATE_NON_TYPE_PARAMETER, K.TEMPLATE_TEMPLATE_PARAMETER)]
-    callback = None
-    if len(options) == 2 and options[1].kind == K.TEMPLATE_TYPE_PARAMETER:
-        tp = options.pop().type.get_canonical()
-        matches = [p for p in params if p.type.kind == TypeKind.RVALUEREFERENCE
-                   and p.type.get_pointee().get_canonical() == tp]
-        if len(matches) != 1:
-            reject(m, 'expected a single deducible forwarding reference for the callback')
-        callback = matches[0]
-    if (not m.is_static_method() or len(options) != 1 or options[0].kind != K.TEMPLATE_NON_TYPE_PARAMETER
-            or options[0].type.get_canonical().kind != TypeKind.ENUM
-            or options[0].type.get_canonical().spelling not in VALUES or not literal(options[0])):
-        reject(m, 'expected a static method template with one defaulted scoped enum parameter')
-    option = options[0]
-    decl = option.type.get_canonical().get_declaration().get_definition()
-    choices = {e.enum_value: identifier(e) for e in decl.get_children() if e.kind == K.ENUM_CONSTANT_DECL}
-    if not choices:
-        reject(option, 'expected at least one enum value')
-    return EnumTemplate([*params, option], tuple(choices.values()), callback)
+    if not m.is_static_method() or not options:
+        reject(m, 'expected a static method template')
+    callbacks, choices, selectors = set(), [], []
+    for option in options:
+        t = option.type.get_canonical()
+        if option.kind == K.TEMPLATE_TYPE_PARAMETER:
+            matches = [p for p in params if p.type.kind == TypeKind.RVALUEREFERENCE
+                       and p.type.get_pointee().get_canonical() == t]
+            if len(matches) != 1:
+                reject(m, 'expected a single deducible forwarding reference for each callback')
+            callbacks.add(matches[0])
+            continue
+        if (callbacks or option.kind != K.TEMPLATE_NON_TYPE_PARAMETER or t.kind != TypeKind.ENUM
+                or t.spelling not in VALUES or not literal(option)):
+            reject(m, 'expected defaulted scoped enum selectors before callable types')
+        decl = t.get_declaration().get_definition()
+        keys = {e.enum_value: identifier(e) for e in decl.get_children() if e.kind == K.ENUM_CONSTANT_DECL}
+        if not keys:
+            reject(option, 'expected at least one enum value')
+        choices.append(tuple(f'::{t.spelling}::{key}' for key in keys.values()))
+        selectors.append(option)
+    return MethodTemplate([*params, *selectors], choices, callbacks)
 
 
-def describe(c, offset, members):
-    name = identifier(c)
+def friend_method(node, name, friends):
+    fn = next((f for f in node.get_children() if f.kind == K.FUNCTION_DECL), None)
+    if not fn or fn.is_deleted_method() or fn.type.is_function_variadic():
+        reject(node, 'expected a concrete friend function')
+    params = list(fn.get_arguments())
+    operands = [p.type.get_canonical().spelling in (name, 'const '+name+' &') for p in params]
+    if fn.spelling not in OPERATORS:
+        if not fn.is_definition() or not any(operands):
+            reject(fn, 'expected an inline friend taking its enclosing type')
+        friends[fn.get_usr()] = fn
+        return None
+    op = OPERATORS[fn.spelling]
+    if len(params)==1 and fn.spelling in ('operator-', 'operator+'):
+        op = '__neg__' if fn.spelling=='operator-' else '__pos__'
+    if (not all(operands) or not (op in BINARY and len(params)==2 or op in UNARY)
+            or fn.result_type.get_canonical().spelling != (name if op in ARITHMETIC or op in UNARY else 'bool')):
+        reject(fn, 'friend operator requires matching class operands and result')
+    hint = repr(name.replace('::', '.'))
+    args = [] if op in UNARY else [('other', name, 'object' if op=='__eq__' else hint)]
+    if op in ARITHMETIC or op in UNARY:
+        return Method(fn, op, args, name, hint)
+    return Method(fn, op, args, 'bool', 'bool')
+
+
+def describe(c, offset, members, friends):
+    identifier(c)
+    name = c.type.get_canonical().spelling
     if not c.is_definition():
         reject(c, 'expected a complete class')
     methods, ctors, fields = {}, [], []
@@ -808,11 +913,18 @@ def describe(c, offset, members):
             aggregate = False
         if m.kind == K.DESTRUCTOR and (m.access_specifier != Access.PUBLIC or m.is_deleted_method()):
             reject(m, 'destructor must be public and usable')
-        if m.kind == K.ENUM_DECL and m.type.get_canonical().spelling in VALUES:
+        if m.kind in (K.ENUM_DECL, K.STRUCT_DECL) and m.type.get_canonical().spelling in VALUES:
             continue
         if m.kind in (K.CXX_ACCESS_SPEC_DECL, K.TYPE_ALIAS_DECL, K.TYPEDEF_DECL) or m.access_specifier != Access.PUBLIC:
             continue
         if m.kind == K.DESTRUCTOR:
+            continue
+        if m.kind == K.FRIEND_DECL:
+            friend = friend_method(m, name, friends)
+            if friend:
+                if friend.name in methods:
+                    reject(m, 'cannot overload a protocol')
+                methods[friend.name] = [friend]
             continue
         if m.kind in (K.FIELD_DECL,K.VAR_DECL):
             field = identifier(m)
@@ -836,13 +948,23 @@ def describe(c, offset, members):
             iterators[m.spelling] = m
             continue
         n = '__init__' if m.kind == K.CONSTRUCTOR else OPERATORS.get(m.spelling) or identifier(m)
+        if n in INPLACE:
+            params = list(m.get_arguments())
+            if (n in methods or m.kind != K.CXX_METHOD or static or len(params) != 1
+                    or params[0].type.get_canonical().spelling not in (name, 'const '+name+' &')
+                    or m.result_type.get_canonical().spelling != name+' &'):
+                reject(m, 'expected a single compound assignment taking its class and returning it by reference')
+            # Only the existing Python owner escapes the in-place slot.
+            hint = repr(name.replace('::', '.'))
+            methods[n] = [Method(m, n, [('other', name, hint)], name, hint)]
+            continue
         args = []
         template = template_parameters(m) if m.kind == K.FUNCTION_TEMPLATE else None
         for p in template.params if template else m.get_arguments():
             arg = identifier(p)
             if arg == 'self':
                 reject(p, 'self is reserved')
-            if template and p == template.callback:
+            if template and p in template.callbacks:
                 args.append((arg, *forwarded_callback(p)))
                 continue
             decl = pointer_target(p.type)
@@ -901,7 +1023,8 @@ def properties(name, fields, methods, ns, code, stub, slots, table, installs):
 }}''')
         if static:
             stub.append(f'    {field}: _ClassVar[{hint}]')
-            installs.append(f'pycpp_detail::StaticField::publish(m,"{name}","{field}",{ns}::{getter})')
+            owner = name.replace('::', '.')
+            installs.append(f'pycpp_detail::StaticField::publish(m,"{owner}","{field}",{ns}::{getter})')
             if writable:
                 if 'set_'+field in methods:
                     reject(m,'static setter name conflicts with a public method')
@@ -930,9 +1053,11 @@ def properties(name, fields, methods, ns, code, stub, slots, table, installs):
         slots['Py_tp_getset']='attributes'
 
 
-def render(c, names, refs, members):
-    name, ctors, groups, iterators, lookups, fields = describe(c, len(refs), members)
-    ns = 'pycpp_bind_' + name
+def render(c, names, refs, members, friends):
+    name, ctors, groups, iterators, lookups, fields = describe(c, len(refs), members, friends)
+    ns = binding_namespace(name)
+    qualified = name.replace('::', '.')
+    parent, _, short = qualified.rpartition('.')
     stub, installs = [], []
     for ref in lookups.values():
         if ref.alias in names:
@@ -941,19 +1066,22 @@ def render(c, names, refs, members):
         refs.append(ref)
         stub.extend([f'class {ref.alias}:', '    @property', '    def key(self) -> int: ...', ''])
         installs.append(f'{ns}::{ref.cpp}::publish(m, "{ref.alias}")')
-    stub.append(f'class {name}:')
-    enum_code, enum_installs = [], []
+    stub.append(f'class {short}:')
+    nested_code, nested_installs, nested_types = [], [], []
     for e in c.get_children():
-        if e.kind == K.ENUM_DECL and e.is_definition() and e.type.get_canonical().spelling in VALUES:
-            decl, impl, calls, _ = enumeration(e, name)
+        if (e.kind in (K.ENUM_DECL, K.STRUCT_DECL) and e.is_definition()
+                and e.type.get_canonical().spelling in VALUES):
+            decl, impl, calls, types = (enumeration(e, qualified) if e.kind == K.ENUM_DECL else
+                                        render(e, names, refs, members, friends))
             stub.extend('    ' + line for line in decl.splitlines())
-            enum_code.append(impl)
-            enum_installs.extend(calls)
+            nested_code.append(impl)
+            nested_installs.extend(calls)
+            nested_types.extend(types)
     for method in ctors:
         if len(ctors)>1:
             stub.append('    @_overload')
         stub.append(method.stub())
-    code = [*enum_code, f"""namespace {ns} {{
+    code = [*nested_code, f"""namespace {ns} {{
 namespace detail = ::pycpp_detail;
 using B = detail::Box<::{name}>;
 static PyObject* construct(PyTypeObject* type, PyObject* const* args, Py_ssize_t n, PyObject* kw, bool kw_dict) {{
@@ -967,19 +1095,54 @@ static PyObject* create(PyTypeObject* type, PyObject* tuple, PyObject* kw) {{
     table = []
     slots = {'Py_tp_new':'create', 'Py_tp_dealloc':'B::drop', 'Py_tp_methods':'methods'}
     if len(ctors)==1:
-        code.append('static char doc[] = '+signature(name,ctors[0],[])+';')
+        code.append('static char doc[] = '+signature(short,ctors[0],[])+';')
         slots['Py_tp_doc']='doc'
     field_installs = []
     properties(name, fields, groups, ns, code, stub, slots, table, field_installs)
     methods = {key: group[0] for key, group in groups.items() if len(group)==1 and not group[0].static}
+    # A non-explicit numeric constructor with defaulted trailing parameters
+    # also accepts Python numbers wherever the operand is the enclosing class.
+    scalars = [ctor.args[0][1] for ctor in ctors if ctor.source.kind==K.CONSTRUCTOR
+               and ctor.args and ctor.source.is_converting_constructor()
+               and ctor.args[0][1] in FLOATS | INTEGERS and all(ctor.defaults[1:])]
+    scalar = scalars[0] if len(scalars)==1 else None
+    check = '(PyFloat_Check({0}) || PyLong_Check({0}))' if scalar in FLOATS else 'PyLong_Check({0})'
     for n, group in groups.items():
         method = group[0]
+        if scalar and (n in INPLACE or (n in BINARY and n != '__eq__' and hidden_friend(method.source))):
+            other = SCALARS[scalar]
+            method.args = [('other',name,repr(qualified+' | '+other))]
+            if n in ARITHMETIC:
+                stub.append(f'    def __r{n[2:]}(self, other: {other}, /) -> {method.hint}: ...')
         for item in group:
             if len(group)>1:
                 stub.append('    @_overload')
             if item.static:
                 stub.append('    @staticmethod')
             stub.append(item.stub())
+        if n in INPLACE:
+            slot, symbol = INPLACE[n]
+            slots['Py_nb_'+slot] = slot
+            mixed = f"""
+        else if ({check.format('b')}) value {symbol} ::{name}(detail::from<{scalar}>(b));""" if scalar else ''
+            code.append(f"""static PyObject* {slot}(PyObject* a, PyObject* b) {{
+    try {{
+        auto& value = B::get(a);
+        if (Py_TYPE(a) == Py_TYPE(b)) value {symbol} B::get(b);{mixed}
+        else Py_RETURN_NOTIMPLEMENTED;
+        Py_INCREF(a);
+        return a;
+    }} catch (...) {{ return detail::translate(); }}
+}}""")
+            continue
+        if n in UNARY:
+            slot, symbol = UNARY[n]
+            slots['Py_nb_'+slot] = slot
+            code.append(f"""static PyObject* {slot}(PyObject* a) {{
+    try {{ return B::make(Py_TYPE(a), {symbol}B::get(a)); }}
+    catch (...) {{ return detail::translate(); }}
+}}""")
+            continue
         if n in BINARY:
             exp = name if n in ARITHMETIC else 'bool'
             if method.result != exp or [t for _, t, _ in method.args] != [name]:
@@ -1055,26 +1218,46 @@ static PyObject* create(PyTypeObject* type, PyObject* tuple, PyObject* kw) {{
         if op not in methods:
             continue
         slots['Py_nb_'+slot] = slot
+        mixed = ''
+        if scalar and hidden_friend(methods[op].source):
+            mixed = f"""
+        if ({check.format('b')}) return B::make(Py_TYPE(a), B::get(a) {symbol} ::{name}(detail::from<{scalar}>(b)));
+        if ({check.format('a')}) return B::make(Py_TYPE(b), ::{name}(detail::from<{scalar}>(a)) {symbol} B::get(b));"""
         code.append(f"""static PyObject* {slot}(PyObject* a, PyObject* b) {{
-    if (Py_TYPE(a) != Py_TYPE(b)) Py_RETURN_NOTIMPLEMENTED;
-    try {{ return B::make(Py_TYPE(a), B::get(a) {symbol} B::get(b)); }}
-    catch (...) {{ return detail::translate(); }}
+    try {{
+        if (Py_TYPE(a) == Py_TYPE(b)) return B::make(Py_TYPE(a), B::get(a) {symbol} B::get(b));{mixed}
+        Py_RETURN_NOTIMPLEMENTED;
+    }} catch (...) {{ return detail::translate(); }}
 }}""")
-    if (BINARY - ARITHMETIC.keys()).intersection(methods):
+    comparisons = (BINARY - ARITHMETIC.keys()).intersection(methods)
+    if comparisons:
         slots['Py_tp_richcompare'] = 'compare'
         code.append("""static PyObject* compare(PyObject* a, PyObject* b, int op) {
-    if (Py_TYPE(a) != Py_TYPE(b)) Py_RETURN_NOTIMPLEMENTED;
     try {
         auto& x = B::get(a);
-        auto& y = B::get(b);""")
+        auto compare_to = [&](auto& y) -> PyObject* {""")
         for key, symbol in (('ne','!='),('le','<='),('ge','>='),('gt','>')):
             if f'__{key}__' in methods:
-                code.append(f'        if (op == Py_{key.upper()}) return detail::to(x {symbol} y);')
+                code.append(f'            if (op == Py_{key.upper()}) return detail::to(x {symbol} y);')
         if '__eq__' in methods:
             slots['Py_tp_hash'] = 'PyObject_HashNotImplemented'
-            code.append('        if (op == Py_EQ || op == Py_NE) return detail::to((x == y) == (op == Py_EQ));')
+            code.append('            if (op == Py_EQ || op == Py_NE) return detail::to((x == y) == (op == Py_EQ));')
         if '__lt__' in methods:
-            code.append('        if (op == Py_LT) return detail::to(x < y);\n        if (op == Py_GT) return detail::to(y < x);')
+            code.append('            if (op == Py_LT) return detail::to(x < y);\n            if (op == Py_GT) return detail::to(y < x);')
+        code.append("""            Py_RETURN_NOTIMPLEMENTED;
+        };
+        if (Py_TYPE(a) == Py_TYPE(b)) return compare_to(B::get(b));""")
+        mixed = {k[2:-2].upper() for k in comparisons if hidden_friend(methods[k].source)}
+        if 'EQ' in mixed and '__ne__' not in methods:
+            mixed.add('NE')
+        if 'LT' in mixed and '__gt__' not in methods:
+            mixed.add('GT')
+        if scalar and mixed:
+            condition = ' || '.join('op == Py_'+key for key in sorted(mixed))
+            code.append(f"""        if (({condition}) && {check.format('b')}) {{
+            auto rhs = ::{name}(detail::from<{scalar}>(b));
+            return compare_to(rhs);
+        }}""")
         code.append('        Py_RETURN_NOTIMPLEMENTED;\n    } catch (...) { return detail::translate(); }\n}')
     values = methods.get('keys') or methods.get('values')
     if iterators:
@@ -1102,14 +1285,16 @@ static PyObject* create(PyTypeObject* type, PyObject* tuple, PyObject* kw) {{
     code.append(f'}} // namespace {ns}')
     attach = VALUES or lookups or any(view.owner == name for view in members.values())
     publish = 'publish<true>' if attach else 'publish'
-    installs.append(f'{ns}::B::{publish}(m, "{name}", {ns}::slots, {ns}::B::fast_new<{ns}::construct>)')
-    installs.extend(enum_installs)
+    owner = f', "{parent}"' if parent else ''
+    installs.append(f'{ns}::B::{publish}(m, "{short}", {ns}::slots, {ns}::B::fast_new<{ns}::construct>{owner})')
+    installs.extend(nested_installs)
     if name in VALUES:
-        installs.append(f'pycpp_detail::remember_type(m,"{name}",{VALUES[name][0]})')
+        installs.append(f'pycpp_detail::remember_type(m,"{qualified}",{VALUES[name][0]})')
     installs.extend(field_installs)
     types = [kind for method in (*ctors, *(m for group in groups.values() for m in group))
              for kind in (method.result, *(arg[1] for arg in method.args)) if isinstance(kind, str)]
     types.extend(t for _,_,t,_ in fields)
+    types.extend(nested_types)
     return '\n'.join(stub)+'\n', '\n'.join(code)+'\n', installs, types
 
 

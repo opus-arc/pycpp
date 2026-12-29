@@ -45,7 +45,7 @@ template<class T, size_t Index> struct EnumValue {
 
 inline int remember_type(PyObject* module, const char* name, size_t slot) {
     auto** types = static_cast<PyObject**>(PyModule_GetState(module));
-    PyObject* type = PyObject_GetAttrString(module, name);
+    PyObject* type = registered_type(module, name);
     if (!type) return -1;
     Py_XSETREF(types[slot], type);
     return 0;
@@ -59,7 +59,7 @@ inline int publish_enum(PyObject* module, const char* name, size_t slot, PyObjec
     Owned module_name(PyModule_GetNameObject(module));
     if (PyObject_SetAttrString(cls.p, "__module__", module_name.p) < 0) return -1;
     if (owner) {
-        Owned parent(PyObject_GetAttrString(module, owner));
+        Owned parent(registered_type(module, owner));
         if (!PyType_Check(parent.p)) type_error("invalid nested enum owner");
         Owned path(PyUnicode_FromFormat("%s.%s", owner, name));
         if (PyObject_SetAttrString(cls.p, "__qualname__", path.p) < 0) return -1;
