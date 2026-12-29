@@ -60,13 +60,20 @@ def sync(pkg, cfg, via):
     cache = tools_dir(pkg) / 'cache'
     marker = cache / 'generation.json'
     stub, cpp = outputs(pkg) / '__init__.pyi', cache / 'bindings.cpp'
-    old = json.loads(marker.read_text()) if marker.exists() else {}
     while True:
+        old = json.loads(marker.read_text()) if marker.exists() else {}
+        # Homebrew's opt symlink survives an upgrade. Detect its new tool
+        # directory without starting a second interpreter on cache hits.
+        try:
+            installation = Path(cfg['tool']).parent.parent.stat().st_ino
+        except FileNotFoundError:
+            installation = None
         before = inputs(pkg, old.get('deps', []))
-        if (old.get('inputs') == before and old.get('generator') == cfg['generator']
+        if (not old.get('pending') and old.get('installation') == installation
+                and old.get('inputs') == before and old.get('generator') == cfg['generator']
                 and old.get('stub') == digest(stub) and old.get('cpp') == digest(cpp)):
             (cache / 'error.txt').unlink(missing_ok=True)
-            return before
+            return before, None
         started = time.time()
         # Keep the build interpreter isolated from PyCharm's multiprocess debugger.
         import subprocess
@@ -87,14 +94,19 @@ def sync(pkg, cfg, via):
             if path.is_symlink() or (path.exists() and old.get(field) and old[field] != digest(path)):
                 raise ImportError(f'pycpp: modified generated file {path}. Move it aside before syncing.')
         updated_cpp = write(cpp, new.pop('cpp'))
-        updated_stub = write(stub, new.pop('stub'))
+        text = new.pop('stub')
+        # Explicit IDE sync still previews the interface without compiling.
+        # An import only publishes a changed stub with a loadable extension.
+        pending = via == 'load' and digest(stub) != hashlib.sha256(text.encode()).hexdigest()
+        updated_stub = not pending and write(stub, text)
         write(cache / 'inputs.txt', '\n'.join(new['inputs']) + '\n')
-        write(marker, json.dumps(dict(new, generator=cfg['generator'],
-                                      stub=digest(stub), cpp=digest(cpp)), sort_keys=True))
+        state = dict(new, generator=cfg['generator'], installation=installation,
+                     pending=pending, stub=digest(stub), cpp=digest(cpp))
+        write(marker, json.dumps(state, sort_keys=True))
         (cache / 'error.txt').unlink(missing_ok=True)
         record(cache, 'generate', via=via, start=started, stub=updated_stub, bindings=updated_cpp)
         if new['inputs'] == inputs(pkg, new['deps']):
-            return new['inputs']
+            return new['inputs'], (stub, text, marker, state) if pending else None
 
 
 def run(command, cache):
@@ -223,7 +235,7 @@ def prepare(pkg, mode='load'):
             raise ImportError('pycpp: project was cleared or disabled')
         cfg = json.loads(config.read_text())
         while True:
-            checked = sync(pkg, cfg, mode)
+            checked, pending = sync(pkg, cfg, mode)
             if mode == 'sync':
                 return
             module = build(pkg, cfg, mode == 'configure')
@@ -235,7 +247,15 @@ def prepare(pkg, mode='load'):
                 spec = importlib.util.spec_from_file_location(package + '._native', module)
                 native = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(native)
+                if pending:
+                    stub, text, marker, state = pending
+                    if stub.is_symlink() or digest(stub) != state['stub']:
+                        raise ImportError(f'pycpp: modified generated file {stub} during build.')
                 export(pkg, module)
+                if pending:
+                    write(stub, text)
+                    state.update(stub=digest(stub), pending=False)
+                    write(marker, json.dumps(state, sort_keys=True))
                 return {k: v for k, v in vars(native).items() if not k.startswith('_')}
 
 

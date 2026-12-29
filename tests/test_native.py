@@ -153,6 +153,96 @@ inline int pick(int x) { return -x; }
         self.assertIn('mode: Transform.Mode = Transform.Mode.Square', stub)
         self.assertIn('f: _Callable[[int, float], None]', stub)
 
+    def test_polymorphic_callback(self):
+        (self.pkg/'helper.hpp').write_text("""
+struct Helper {
+    template<typename F> static double extract(F&& f, const std::vector<Sample>& data) {
+        return f(data).reading;
+    }
+};
+""")
+        self.h.write_text("""
+#pragma once
+#include <vector>
+#include <utility>
+struct Sample { double reading; };
+#include "helper.hpp"
+using Rows = std::vector<Sample>;
+using Numbers = std::vector<double>;
+inline Sample score(const Rows& xs) { return xs.at(0); }
+inline double score(const Numbers& xs) { return xs.at(0); }
+inline bool direct(Sample (*one)(const Rows&), double (*two)(const Numbers&)) {
+    return one == static_cast<decltype(one)>(score) && two == static_cast<decltype(two)>(score);
+}
+class Survey {
+public:
+    template<class F> static double run(F&& fn, const Numbers& a, const Rows& b) {
+        double base = fn(a);
+        return base + Helper::extract(std::forward<F>(fn), b);
+    }
+};
+""")
+        self.check("""
+            import unittest
+            raises = unittest.TestCase().assertRaises
+            sample = cpp.Sample(4)
+            def run(f): return cpp.Survey.run(f, [3], [sample])
+            assert cpp.direct(cpp.score, cpp.score) and not cpp.direct(cpp.score, sum)
+            assert run(cpp.score) == 7
+            seen = []
+            def read(row):
+                seen.append(row)
+                if isinstance(row[0], cpp.Sample):
+                    assert run(lambda r: r[0]) == 7
+                    row[0].reading += 1
+                return row[0]
+            assert run(read) == 8 and sample.reading == 4
+            assert seen[0] == [3.] and seen[1][0].reading == 5
+            with raises(TypeError): run(lambda r: 3.)
+            error = ValueError('inner')
+            def fail(row):
+                if isinstance(row[0], cpp.Sample): raise error
+                return 1.
+            with raises(ValueError) as raised: run(fail)
+            assert raised.exception is error and run(cpp.score) == 7
+        """)
+        stub = self.stub.read_text()
+        self.assertIn('def __call__(self, a0: list[Sample], /) -> Sample:', stub)
+        self.assertIn('def __call__(self, a0: list[float], /) -> float:', stub)
+
+    def test_float_callback_snapshots(self):
+        self.h.write_text("""
+#include <vector>
+using Row = std::vector<double>;
+inline void sample(void (*f)(const Row&), Row row) {
+    f(row);
+    f(row);
+    row.at(0) = -0.0;
+    f(row);
+    row.push_back(42);
+    f(row);
+    row.resize(1);
+    f(row);
+}
+""")
+        self.check("""
+            import math, struct
+            nan = struct.unpack('>d', bytes.fromhex('7ff8000000000012'))[0]
+            row = [0., nan] + [3.] * 128
+            seen = []
+            def capture(xs):
+                seen.append(xs)
+                if len(seen) == 2:
+                    xs.clear()
+                    cpp.sample(lambda other: other.clear(), row)
+            cpp.sample(capture, row)
+            assert [len(x) for x in seen] == [130,0,130,131,1]
+            assert seen[3][-1] == 42 and seen[0][-1] == seen[2][-1] == 3
+            assert math.copysign(1,seen[0][0]) == 1 and math.copysign(1,seen[2][0]) == -1
+            assert struct.pack('>d',seen[2][1]) == struct.pack('>d',nan)
+            assert len({id(x) for x in seen}) == 5
+        """)
+
     def test_nested_values_and_output_callbacks(self):
         self.h.write_text("""
 #include <vector>

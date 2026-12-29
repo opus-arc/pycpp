@@ -83,6 +83,23 @@ class Bridge(unittest.TestCase):
         self.call(*PY, 'import example as e; assert e.Node().value()==13')
         self.assertNotIn('later', self.stub.read_text())
 
+    def test_failed_build_keeps_published_interface(self):
+        self.init()
+        h = self.pkg/'score.hpp'
+        self.bridge.write_text('#include "score.hpp"\n')
+        h.write_text('inline int first() { return 1; }\n')
+        self.call(*PY, 'import example; assert example.first() == 1')
+        previous = self.stub.read_bytes()
+        module = next(self.tools.glob('_native.*.so'))
+        binary = module.read_bytes()
+        h.write_text('int missing();\n')
+        self.assertIn('missing', self.call(*PY, 'import example', fail=True))
+        self.assertEqual(previous, self.stub.read_bytes())
+        self.assertEqual(binary, module.read_bytes())
+        h.write_text('inline int ready() { return 2; }\n')
+        self.call(*PY, 'import example; assert example.ready() == 2')
+        self.assertIn('def ready(', self.stub.read_text())
+
     def test_public_field_diagnostic_and_internal_type(self):
         self.init()
         stub = self.stub.read_bytes()

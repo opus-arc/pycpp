@@ -27,9 +27,14 @@ functions share the same argument conversion and C++ exception handling.
 
 A function pointer such as `double (*)(const std::vector<double>&)` accepts
 a Python callable. Each call receives an independent `list[float]`. The return
-value is converted to `double`. You can also pass an unambiguous free function
-or static method from the same extension. For an exact C++ signature match,
-PyCpp passes its native address directly.
+value is converted to `double`. For repeated single-vector callbacks PyCpp
+can reuse unchanged immutable floats. Every list remains an independent
+snapshot. Retaining or mutating a list is safe.
+
+Pass a free function or static method from the same extension to keep the
+loop in C++. PyCpp selects an exact native signature even from an overload
+set. Wrapping that function in a Python lambda sends each evaluation through
+Python. The callback count is determined by the C++ algorithm.
 
 Use callbacks only within the enclosing call, on its original thread with the
 GIL held. Do not store these pointers. Allow exceptions to unwind to the
@@ -48,13 +53,28 @@ with `F&& score` and `G&& fill`. Either group may be omitted. Selectors appear
 after ordinary arguments in Python. PyCpp compiles one specialization per
 distinct combination and selects it once per call.
 
-Use a consistent signature for each callable. Supply a function pointer alias
+Use a consistent result type for each argument signature. Supply a function pointer alias
 or use a typed initialization, assignment or direct return to establish the
 result type. For example, `const double result = score(row);` establishes a
 numeric result. A standalone `fill(input, output);` on a const numeric vector
 and a writable numeric vector infers an output callback. PyCpp follows forwarding
-to an unambiguous method template in the same class and recognizes a callback
+to an unambiguous method template across classes and recognizes a callback
 returned from a local lambda whose result is assigned to a typed variable.
+
+A single forwarded callable can take both `const std::vector<double>&`
+and `const std::vector<Sample>&`. In Python, use one function that works
+on both lists, or pass an exported C++ overload set with both signatures.
+The generated typing protocol lists each input and result separately.
+For `score(xs).reading`, PyCpp can infer a record result when exactly one
+exported record among the inputs or vector elements declares that field.
+Return the record itself from Python to preserve its other fields.
+
+During an import, changed type hints are published after the new extension
+loads. An explicit `pycpp sync` still previews declarations without compiling.
+Run `python benchmarks/callbacks.py` to compare the native sweep, a minimal
+Python callback, a Python sum and a bound C++ overload. Each sample runs
+one sweep in a fresh process with a prebuilt extension. The benchmark
+reports call time, full process time and peak process memory on macOS.
 
 ```cpp
 #include <vector>

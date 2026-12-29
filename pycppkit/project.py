@@ -149,6 +149,7 @@ BRIDGE_IGNORE_148 = '''# Managed by pycpp. Keep C++ sources and development file
 !/_pycpp/_native.cpython-3[0-9][0-9]t-darwin.so
 '''
 # Projects created by the bulk-conversion revision before the two editions merged.
+RUNTIME_220 = '4cd8018e3d52b75cc231b4befe2753145aa70798f5df432d4094501db9b6ecd0'
 RUNTIME_BULK = '4f35be0fcd3c1805c3ab0e16ebc7cf4e35b6d8ab1746b9927f6e6f636f09d733'
 RUNTIME_SHARED = '5195a07030d2545f6912b7ebe3a8a3a107f10ad95751aa337df1f2672cb90073'
 RUNTIME_LOCAL = 'b4fbb7b048a953a6a979488551cd8fc60d43da2f8c895bb500270721dc9a8083'
@@ -207,7 +208,7 @@ def managed_file(path):
             or (path.name == 'CMakeLists.txt' and sha in (OLD_CMAKE, CMAKE_131))
             or (path.name == 'runtime.py' and sha in (
                 OLD_RUNTIME, RUNTIME_110, RUNTIME_120, RUNTIME_131, RUNTIME_148,
-                RUNTIME_SHARED, RUNTIME_LOCAL, RUNTIME_BULK)))
+                RUNTIME_SHARED, RUNTIME_LOCAL, RUNTIME_BULK, RUNTIME_220)))
 
 
 def read_json(path):

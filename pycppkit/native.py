@@ -8,7 +8,7 @@ import math
 import re
 from pathlib import Path
 
-from clang.cindex import (AccessSpecifier as Access, BinaryOperator, CursorKind as K, ExceptionSpecificationKind,
+from clang.cindex import (AccessSpecifier as Access, BinaryOperator, Cursor, CursorKind as K, ExceptionSpecificationKind,
                           RefQualifierKind, TokenKind, TypeKind, conf)
 
 INTEGERS = {'char', 'int', 'long', 'long long', 'short', 'unsigned int', 'unsigned long',
@@ -160,6 +160,7 @@ def callback_signature(p, result, parameters, *, write_last=False):
         args[-1] = args[-1].removeprefix('const ')
     kind = f'{ret} (*)({", ".join(args)})'
     CALLBACKS[kind] = f'{ret} ({", ".join(args)})'
+    CALLBACK_HINTS[kind] = (hints, hint)
     return kind, f'_Callable[[{", ".join(hints)}], {hint}]'
 
 
@@ -209,6 +210,25 @@ def call_sites(node, local=None):
             yield from call_sites(child, local)
 
 
+def projected_result(call, member):
+    # Clang leaves f(xs).field dependent. Only accept a field declared on
+    # one unambiguous exported record among the argument element types.
+    tokens = [t.spelling for t in member.get_tokens() if t.kind != TokenKind.COMMENT]
+    if len(tokens) < 2 or tokens[-2] != '.':
+        return None
+    candidates = {}
+    for arg in call.get_arguments():
+        t = arg.type.get_canonical()
+        if t.spelling.removeprefix('const ').startswith('std::vector<'):
+            t = t.get_template_argument_type(0).get_canonical()
+        name = t.spelling.removeprefix('const ')
+        if name in VALUES and any(field.kind == K.FIELD_DECL and field.spelling == tokens[-1]
+                                  for field in t.get_declaration().get_children()):
+            candidates[name] = t.get_declaration().type
+    if len(candidates) == 1:
+        return next(iter(candidates.values()))
+
+
 def callback_calls(p, seen, method=None):
     """Follow forwarding between templates and calls returned by a local lambda."""
     if p in seen:
@@ -224,6 +244,8 @@ def callback_calls(p, seen, method=None):
                 lhs, rhs = parent.get_children()
                 if rhs == call:
                     result = lhs.type
+            elif parent.kind == K.MEMBER_REF_EXPR:
+                result = projected_result(call, parent)
             elif parent.kind == K.RETURN_STMT and local is None:
                 result = method.result_type
             elif parent.kind == K.RETURN_STMT and local.kind == K.VAR_DECL:
@@ -239,12 +261,12 @@ def callback_calls(p, seen, method=None):
         ref = call_target(call)
         if not ref or ref.kind != K.OVERLOADED_DECL_REF or conf.lib.clang_getNumOverloadedDecls(ref) != 1:
             continue
-        target = conf.lib.clang_getOverloadedDecl(ref, 0)
-        sibling = next((m for m in method.semantic_parent.get_children()
-                        if m.kind == K.FUNCTION_TEMPLATE and m == target), None)
-        if sibling is None:
+        # The raw libclang accessor omits the cursor's translation unit.
+        # Follow the actual declaration even when it belongs to another class.
+        target = Cursor.from_result(conf.lib.clang_getOverloadedDecl(ref, 0), ref)
+        if not target or target.kind != K.FUNCTION_TEMPLATE or target.location.is_in_system_header:
             continue
-        params = (q for q in sibling.get_children() if q.kind == K.PARM_DECL)
+        params = (q for q in target.get_children() if q.kind == K.PARM_DECL)
         for arg, param in zip(call.get_arguments(), params):
             if param.type.kind != TypeKind.RVALUEREFERENCE:
                 continue
@@ -257,21 +279,33 @@ def callback_calls(p, seen, method=None):
                 yield from callback_calls(param, seen)
 
 
+def shape(t):
+    if t.kind == TypeKind.LVALUEREFERENCE:
+        t = t.get_pointee()
+    return t.get_canonical().spelling.removeprefix('const ')
+
+
 def forwarded_callback(p):
-    """Resolve F&& from calls to this parameter, without depending on its name."""
+    """Collect independent instantiations of a single generic callable."""
+    groups = {}
+    for site in callback_calls(p, set()):
+        args = tuple(shape(a.type) for a in site[0].get_arguments())
+        groups.setdefault(args, []).append(site)
+    if not groups:
+        reject(p, 'expected a call signature for the forwarded callback')
+    signatures = [infer_callback(p, args, sites) for args, sites in groups.items()]
+    if len(signatures) == 1:
+        return signatures[0]
+    kinds = tuple(kind for kind, _ in signatures)
+    key = ', '.join(kinds)
+    if key not in CALLBACK_SETS:
+        CALLBACK_SETS[key] = (f'_Callback{len(CALLBACK_SETS)}', kinds)
+    return key, repr(CALLBACK_SETS[key][0])
+
+
+def infer_callback(p, args, sites):
     method = p.semantic_parent
-    sites = list(callback_calls(p, set()))
     calls = [call for call, _, _ in sites]
-
-    def shape(t):
-        if t.kind == TypeKind.LVALUEREFERENCE:
-            t = t.get_pointee()
-        return t.get_canonical().spelling.removeprefix('const ')
-
-    shapes = {tuple(shape(a.type) for a in c.get_arguments()) for c in calls}
-    if len(shapes) != 1:
-        reject(p, 'expected one consistent call signature for the forwarded callback')
-    args = shapes.pop()
     results = {shape(t): t.get_canonical() for _, t, _ in sites if t and shape(t) not in ('auto','<dependent type>')}
     # Prefer an explicit function pointer alias whose parameters match all uses.
     aliases = {}
@@ -335,6 +369,8 @@ def output(t, expr):
 
 
 def argument(kind, item, index=0):
+    if kind in CALLBACK_SETS:
+        return f'detail::CallbackSet<{index}, {kind}>({item})'
     if kind in CALLBACKS:
         return f'detail::Callback<{kind}, {index}>({item}).get()'
     if kind.startswith('std::span<'):
@@ -488,6 +524,8 @@ def result_lookup(m, lookups, members):
 VALUES = {}
 VARIANTS = {}
 CALLBACKS = {}
+CALLBACK_HINTS = {}
+CALLBACK_SETS = {}
 NATIVE_TARGETS = []
 
 
@@ -495,6 +533,8 @@ def discover_values(declarations, refs):
     VALUES.clear()
     VARIANTS.clear()
     CALLBACKS.clear()
+    CALLBACK_HINTS.clear()
+    CALLBACK_SETS.clear()
     NATIVE_TARGETS.clear()
     def register(c):
         if not c.is_definition():
@@ -576,6 +616,8 @@ def matches_hint(hint, item):
     if hint == 'None':
         return f'({item} == Py_None)'
     base = hint.split('[')[0]
+    if hint.startswith("'_Callback"):
+        return f'PyCallable_Check({item})'
     check = {'int':'PyLong_Check', 'str':'PyUnicode_Check', 'float':'PyFloat_Check',
              'bool':'PyBool_Check', 'list':'PyList_Check', '_List':'PyList_Check',
              'dict':'PyDict_Check', 'tuple':'PyTuple_Check', 'set':'PyAnySet_Check',
@@ -632,7 +674,7 @@ def invocation(m, items, owner, constructor):
         value = argument(kind, item, i)
         if d:
             value = f'({item} ? {value} : static_cast<{kind}>({d[0]}))'
-        if borrowed and kind not in CALLBACKS:
+        if borrowed and kind not in CALLBACKS and kind not in CALLBACK_SETS:
             prefix.append(f'auto v{i} = {value};')
             value = f'std::move(v{i})'
         params.append(value)
@@ -761,11 +803,12 @@ def wrapper(owner, group):
     first = group[0]
     n = first.name
     fn = ('call_' if owner else 'pycpp_free_') + n
-    if (len(group) == 1 and (not owner or first.static) and first.source.kind != K.FUNCTION_TEMPLATE
-            and not hidden_friend(first.source)):
+    if not owner or first.static:
         wrapper_name = f'{binding_namespace(owner)}::{fn}' if owner else fn
         target = f'::{owner}::{n}' if owner else f'::{n}'
-        NATIVE_TARGETS.append((first.source, wrapper_name, target))
+        for item in group:
+            if item.source.kind != K.FUNCTION_TEMPLATE and not hidden_friend(item.source):
+                NATIVE_TARGETS.append((item.source, wrapper_name, target))
     flag = 'METH_FASTCALL | METH_KEYWORDS'
     params = 'PyObject* const* args, Py_ssize_t n, PyObject* kw'
     receiver = ['$module','/'] if not owner else ['$self','/']
@@ -1391,7 +1434,15 @@ def emit(classes, functions, refs, members):
         stubs.append(hint)
         code.append(wrapper)
         methods.append(entry)
+    for name, kinds in CALLBACK_SETS.values():
+        stubs.append(f'class {name}(_Protocol):')
+        for kind in kinds:
+            args, result = CALLBACK_HINTS[kind]
+            params = ', '.join(['self', *(f'a{i}: {arg}' for i, arg in enumerate(args)), '/'])
+            stubs.extend(['    @_overload', f'    def __call__({params}) -> {result}: ...'])
     stub = '\n'.join(stubs)
+    if CALLBACK_SETS:
+        stub = 'from typing import Protocol as _Protocol\n' + stub
     if '_Buffer' in stub:
         stub = ('import sys as _sys\n'
                 'if _sys.version_info >= (3, 12):\n'
