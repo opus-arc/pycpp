@@ -36,6 +36,7 @@ class Native(unittest.TestCase):
     def test_function_pointers(self):
         self.h.write_text("""
 #include <vector>
+#include <utility>
 using Row = std::vector<double>;
 inline double first(const Row& v) { return v.at(0); }
 class Sampler {
@@ -74,6 +75,15 @@ public:
         if constexpr (mode == Mode::Raw) return {base, next};
         return {scale * base * base, scale * next * next};
     }
+    template<Mode mode = Mode::Raw, typename Op>
+    static Row repeat(Op&& metric, Row data, int count = 1) {
+        for (int i = 0; i < count; ++i) data = run<mode>(metric, data);
+        return data;
+    }
+    template<Mode mode = Mode::Raw, typename Op>
+    static Row relay(Op&& metric, const Row& data) {
+        return repeat<mode>(std::forward<Op>(metric), data);
+    }
 };
 inline int combine(int (*f)(int), int (*g)(int), int n) { return f(n) - g(n); }
 inline void send(void (*f)(int, double), int (*source)()) { f(source(), 2.5); }
@@ -104,6 +114,10 @@ inline int pick(int x) { return -x; }
             assert T.run(sum, [2, 3]) == [25, 36]
             assert T.run(cpp.first, [2, 3], 0.5) == [2, 4.5]
             assert T.run(lambda r: r[0], [2], mode=T.Mode.Raw) == [2, 3]
+            assert T.repeat(sum, [2], count=2) == [5, 6]
+            assert T.repeat(sum, [2], mode=T.Mode.Square) == [4, 9]
+            assert T.relay(lambda v: 2*v[0], [3]) == [6, 8]
+            with raises(ZeroDivisionError): T.relay(lambda v: 1/0, [3])
             with raises(TypeError): T.run(sum, [1], mode=mode.Once)
             seen = []
             class Score:
@@ -1235,6 +1249,8 @@ class Sample { public: double eval(double x) { return affine(x); } };
                      'int use(int& (*fn)(int));', 'int use(int (*fn)(int*));',
                      'struct A { template<int N = 1> static int run(); };',
                      'struct A { template<class T> static T run(T x); };',
+                     'struct A { enum class M { X }; template<M m=M::X, class F> '
+                     'static int run(F&& f) { return run<m>(f); } };',
                      'struct A { enum class M { X }; template<M m=M::X, class F> '
                      'static int run(F&& f) { return f(2) + f(2,3); } };'):
             with self.subTest(decl=decl):

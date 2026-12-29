@@ -45,6 +45,8 @@ such as `template<Mode mode = Mode::Raw, typename F>` with `F&& score`.
 Use a consistent argument signature in every direct call. Declare a matching
 function pointer alias in the class or initialize a numeric local directly
 from the callback, for example `const double result = score(row);`.
+PyCpp also follows a callback forwarded to another unambiguous static
+method template in the same class, including through `std::forward`.
 
 ```cpp
 #include <vector>

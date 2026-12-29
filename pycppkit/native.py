@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 from clang.cindex import (AccessSpecifier as Access, CursorKind as K, ExceptionSpecificationKind,
-                          RefQualifierKind, TokenKind, TypeKind)
+                          RefQualifierKind, TokenKind, TypeKind, conf)
 
 INTEGERS = {'char', 'int', 'long', 'long long', 'short', 'unsigned int', 'unsigned long',
             'unsigned long long', 'unsigned short', 'signed char', 'unsigned char'}
@@ -176,10 +176,50 @@ def callback_type(fn, p):
     return callback_signature(p, fn.get_result(), parameters)
 
 
+def call_target(call):
+    callee = next(call.get_children(), None)
+    return callee.referenced if callee else None
+
+
+def callback_calls(p, seen):
+    """Follow direct forwarding between unambiguous templates in the same class."""
+    if p in seen:
+        return
+    seen.add(p)
+    method = p.semantic_parent
+    for call in method.walk_preorder():
+        if call.kind != K.CALL_EXPR:
+            continue
+        if call.referenced == p:
+            yield call
+            continue
+        # Clang represents a dependent call like apply<mode>(f, x) by an
+        # overload set. Resolve the declaration, never a spelling alone.
+        ref = call_target(call)
+        if not ref or ref.kind != K.OVERLOADED_DECL_REF or conf.lib.clang_getNumOverloadedDecls(ref) != 1:
+            continue
+        target = conf.lib.clang_getOverloadedDecl(ref, 0)
+        sibling = next((m for m in method.semantic_parent.get_children()
+                        if m.kind == K.FUNCTION_TEMPLATE and m == target), None)
+        if sibling is None:
+            continue
+        params = (q for q in sibling.get_children() if q.kind == K.PARM_DECL)
+        for arg, param in zip(call.get_arguments(), params):
+            if param.type.kind != TypeKind.RVALUEREFERENCE:
+                continue
+            if arg.kind == K.CALL_EXPR:
+                wrapper = call_target(arg)
+                if not wrapper or wrapper.spelling not in ('forward', 'move'):
+                    continue
+                arg = next(iter(arg.get_arguments()), None)
+            if arg and arg.referenced == p:
+                yield from callback_calls(param, seen)
+
+
 def forwarded_callback(p):
     """Resolve F&& from calls to this parameter, without depending on its name."""
     method = p.semantic_parent
-    calls = [c for c in method.walk_preorder() if c.kind == K.CALL_EXPR and c.referenced == p]
+    calls = list(callback_calls(p, set()))
 
     def shape(t):
         if t.kind == TypeKind.LVALUEREFERENCE:
