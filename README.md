@@ -245,6 +245,14 @@ to select it, even when clangd offers a larger expression or declaration.
 Use **Extend Selection** to grow the selection. Triple-click still selects
 the line with PyCharm's default settings.
 
+Paste a block at the desired indentation or on an empty line inside a
+function. PyCpp shifts the block together, preserving relative indentation,
+aligned arguments, blank lines and multiline string contents. You can start
+the selection at the first token or include the leading spaces. For external
+text, include the first line's indentation when copying an incomplete block.
+One Undo restores the selection's original text. Multi-caret and column
+pastes retain PyCharm's standard behavior.
+
 PyCharm's **Reformat Code** action and clangd use four spaces per indent
 level by default. Pressing Enter between paired braces keeps the caret
 on the indented line inside the block, including when clangd adds a space

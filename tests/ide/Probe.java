@@ -1,18 +1,22 @@
 package local.pycpp.probe;
 
 import com.intellij.ide.DataManager;
+import com.intellij.openapi.ide.CopyPasteManager;
 import com.intellij.ide.impl.OpenProjectTask;
 import com.intellij.ide.impl.TrustedProjects;
 import com.intellij.openapi.actionSystem.*;
 import com.intellij.openapi.application.*;
 import com.intellij.openapi.editor.*;
 import com.intellij.openapi.editor.actionSystem.*;
+import com.intellij.openapi.command.CommandProcessor;
+import com.intellij.codeInsight.CodeInsightSettings;
 import com.intellij.openapi.fileEditor.*;
 import com.intellij.openapi.project.*;
 import com.intellij.openapi.project.ex.ProjectManagerEx;
 import com.intellij.openapi.vfs.*;
 import com.intellij.psi.*;
 import java.nio.file.*;
+import java.awt.datatransfer.*;
 import java.util.List;
 import com.intellij.codeInsight.completion.*;
 import com.intellij.codeInsight.lookup.*;
@@ -84,7 +88,7 @@ public final class Probe implements ApplicationStarter {
                 id==501 ? 1024 : 0,x,y+editor.getLineHeight()/2,k,false,1));
         }
     }
-    void wordSelection(String name) throws Exception {
+    void openWithClangd(String name) throws Exception {
         edt(()->open(name));
         // Without a running server the IDE already selects individual words.
         var ready = new java.util.concurrent.atomic.AtomicBoolean();
@@ -96,6 +100,9 @@ public final class Probe implements ApplicationStarter {
             });
         }
         check(ready.get(),"clangd selection ranges unavailable for "+name);
+    }
+    void wordSelection(String name) throws Exception {
+        openWithClangd(name);
         edt(()->{
             var doc=editor.getDocument();
             long stamp=doc.getModificationStamp();
@@ -123,6 +130,109 @@ public final class Probe implements ApplicationStarter {
             check(stamp==doc.getModificationStamp(),"selection modified text");
             log("WORD_SELECTION "+name+" clangd active, 18 double-clicks, extend and triple-click passed");
         });
+    }
+    // The headless IDE keeps its clipboard in memory, separate from macOS.
+    CopyPasteManager clipboard() {
+        check(ApplicationManager.getApplication().isHeadlessEnvironment(),"requires an isolated clipboard");
+        return CopyPasteManager.getInstance();
+    }
+    void fixture(String marked) {
+        int a=marked.indexOf('|'), b=marked.lastIndexOf('|');
+        var d=editor.getDocument();
+        CommandProcessor.getInstance().executeCommand(project,()->ApplicationManager.getApplication()
+            .runWriteAction(()->d.setText(marked.replace("|",""))),"Fixture",null);
+        editor.getSelectionModel().removeSelection();
+        editor.getCaretModel().moveToOffset(a);
+        if (a!=b) editor.getSelectionModel().setSelection(a,b-1);
+    }
+    Transferable copy(String marked) {
+        fixture(marked);
+        var c=clipboard();
+        action("EditorCopy");
+        return c.getContents();
+    }
+    void paste(Transferable value) {
+        clipboard().setContents(value);
+        action("EditorPaste");
+    }
+    void pasted(String marked, Transferable value, String insert) {
+        fixture(marked);
+        int at=marked.indexOf('|');
+        String expected=marked.substring(0,at)+insert+marked.substring(marked.lastIndexOf('|')+1);
+        paste(value);
+        String actual=editor.getDocument().getText();
+        check(actual.equals(expected),"paste ["+actual.replace('\n','|')+"] expected ["+expected.replace('\n','|')+"]");
+        check(editor.getCaretModel().getOffset()==at+insert.length(),"paste caret ["+actual+"]");
+    }
+    void pasteCases() throws Exception {
+        openWithClangd("demo/src/select.cpp");
+        var options=CodeInsightSettings.getInstance();
+        int mode=options.REFORMAT_ON_PASTE;
+        boolean indent=options.INDENT_TO_CARET_ON_PASTE;
+        try {
+            edt(()->{
+                String block="        if (n) {\n            foo();\n        }";
+                String body="if (n) {\n        foo();\n    }";
+                var token=copy("        |"+block.substring(8)+"|");
+                var whole=copy("|"+block+"|");
+                for (int m : new int[]{CodeInsightSettings.NO_REFORMAT,CodeInsightSettings.INDENT_BLOCK,
+                        CodeInsightSettings.INDENT_EACH_LINE,CodeInsightSettings.REFORMAT_BLOCK}) {
+                    options.REFORMAT_ON_PASTE=m;
+                    options.INDENT_TO_CARET_ON_PASTE=m==CodeInsightSettings.NO_REFORMAT;
+                    for (var v : List.of(token,whole,new StringSelection(block),new StringSelection(block.substring(8))))
+                        pasted("void f() {\n    |\n}",v,body);
+                    pasted("void f() {\n|\n}",token,"    "+body);
+                    pasted("void f() {\n|    old();\n    old();|\n}",whole,"    "+body);
+                }
+                options.REFORMAT_ON_PASTE=CodeInsightSettings.NO_REFORMAT;
+                options.INDENT_TO_CARET_ON_PASTE=true;
+                pasted("void f() {|}",whole,"\n    "+body+"\n");
+                pasted("void f() {\n    if (n) {\n    |}\n}",new StringSelection("a();\nb();"),
+                    "    a();\n        b();\n    ");
+                pasted("void f() {\n    auto step = |;\n}",new StringSelection("[](int n) {\n    return n + 1;\n}"),
+                    "[](int n) {\n        return n + 1;\n    }");
+                pasted("void f() {\n    if (n) {\n|\n    }\n}",new StringSelection(
+                    "// 中文 { }\r\nx  = 1;\r\n\r\nlong_name  = 2;"),"        // 中文 { }\n        x  = 1;\n\n        long_name  = 2;");
+                pasted("void f() {\n    |return;\n}",new StringSelection("        g();\n"),"g();\n    ");
+                pasted("void f() {\n    |old();|\n}",new StringSelection("        g();"),"g();");
+                pasted("void f() {\n    return |a|;\n}",new StringSelection("a  +  b"),"a  +  b");
+                pasted("void f() {\n    |  tail\n}",new StringSelection("  "),"  ");
+                String raw="  a\n    b\nc";
+                pasted("void f() {\n    auto s = R\"doc(\n    |\n)doc\";\n}",new StringSelection(raw),raw);
+                String literal="auto s = R\"doc(\n"+raw+"\n)doc\";";
+                pasted("void f() {\n    |\n}",new StringSelection(literal+"\nx();"),literal+"\n    x();");
+                fixture("void f() {\n    |a();\n    b();\n}");
+                editor.getCaretModel().addCaret(new VisualPosition(2,4));
+                paste(new StringSelection("x\ny"));
+                check(lineText(1).equals("    xa();") && lineText(2).equals("    yb();"),"multi-caret paste");
+                editor.getCaretModel().removeSecondaryCarets();
+                String change="void f() {\n    |a();\n    b();|\n}";
+                pasted(change,token,body);
+                var undo=com.intellij.openapi.command.undo.UndoManager.getInstance(project);
+                var fe=FileEditorManager.getInstance(project).getSelectedEditor(file);
+                String result=editor.getDocument().getText();
+                undo.undo(fe);
+                check(editor.getDocument().getText().equals(change.replace("|","")),"partial undo of paste");
+                undo.redo(fe);
+                check(editor.getDocument().getText().equals(result),"partial redo of paste");
+            });
+            Thread.sleep(500);
+            edt(()->check(lineText(2).equals("        foo();"),"paste drift after clangd"));
+            var fragment=new java.util.concurrent.atomic.AtomicReference<Transferable>();
+            edt(()->fragment.set(copy("        |if (n) {\n            foo();|")));
+            openWithClangd("demo/custom/short.hpp");
+            edt(()->{
+                pasted("void f() {\n|\n}",fragment.get(),"  if (n) {\n      foo();");
+                pasted("void f() {\n|\n}",new StringSelection("if (n) {\n  ++n;\n}"),"  if (n) {\n    ++n;\n  }");
+                open("plain.cpp");
+                String text="if (n) {\n    foo();\n}";
+                pasted("void f() {\n    |\n}",new StringSelection(text),text);
+                log("PASTE_CASES managed and plain, copy origins, modes, selection, undo and redo passed");
+            });
+        } finally {
+            options.REFORMAT_ON_PASTE=mode;
+            options.INDENT_TO_CARET_ON_PASTE=indent;
+        }
     }
     void snap(String label) { edt(()->state(label)); }
     void down() {edt(()->{action("EditorDown");action("EditorLineEnd");});}
@@ -320,14 +430,9 @@ public final class Probe implements ApplicationStarter {
             check(lineText(1).contains("xint changed;") && lineText(3).contains("xint b;"),"multiple carets");
             editor.getCaretModel().removeSecondaryCarets();
             mark("MULTI");
-            // Supply an in-memory Transferable directly to EditorPaste. The user's
-            // system clipboard must not be changed by the integration test.
             editor.getCaretModel().moveToLogicalPosition(new LogicalPosition(5,10));
             action("EditorEnter");
-            var paste=(EditorAction)ActionManager.getInstance().getAction("EditorPaste");
-            com.intellij.openapi.command.CommandProcessor.getInstance().executeCommand(project,()->
-                paste.getHandlerOfType(EditorTextInsertHandler.class).execute(editor,data,
-                    ()->new java.awt.datatransfer.StringSelection("int pasted;")), "Paste",null);
+            paste(new StringSelection("int pasted;"));
             mark("PASTE");
             check(lineText(6).equals("    int pasted;"),"paste changed");
         });
@@ -372,6 +477,7 @@ public final class Probe implements ApplicationStarter {
         edt(()->{click(1,0);mark("OUTSIDE");});
         keys("x");
         edt(()->check(lineText(1).startsWith("x"),"unmanaged editor affected"));
+        pasteCases();
     }
     @Override public void main(List<String> args) {
         try {

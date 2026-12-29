@@ -37,7 +37,9 @@ final class LineIndent {
             return tabs ? "\t".repeat(col/tab) + " ".repeat(col%tab) : " ".repeat(col);
         }
         int column(String s, int end) {
-            int col=0;
+            return column(s,end,0,tab);
+        }
+        static int column(String s, int end, int col, int tab) {
             for (int i=0; i<end; i++) col += s.charAt(i)=='\t' ? tab-col%tab : 1;
             return col;
         }
@@ -52,16 +54,21 @@ final class LineIndent {
     private static final Pattern RAW = Pattern.compile("R\"([^\\s()\\\\]{0,16})\\(");
 
     // Mask comments, directives and literals without changing character columns.
-    private static final class Lexer {
+    static final class Lexer {
         String until;
         boolean directive;
+        boolean inLiteral() { return until!=null && !until.equals("*/"); }
+
         String code(String line) {
             if (directive || until==null && line.stripLeading().startsWith("#")) {
                 directive = line.stripTrailing().endsWith("\\");
                 return "";
             }
+            if (until==null && line.indexOf('"')<0 && line.indexOf('\'')<0 && line.indexOf('/')<0)
+                return line.stripTrailing();
             StringBuilder out = new StringBuilder(line);
-            char quote=0;
+            char quote=until!=null && until.length()==1 ? until.charAt(0) : 0;
+            if (quote!=0) until=null;
             for (int i=0; i<line.length(); i++) {
                 char c=line.charAt(i);
                 if (until!=null) {
@@ -93,8 +100,11 @@ final class LineIndent {
 
     // Null means the platform should keep control, e.g. in raw strings or macros.
     static String at(int line, IntFunction<String> read, Style style, String incoming, String platform) {
+        return at(line,read,style,incoming,platform,new Lexer());
+    }
+
+    static String at(int line, IntFunction<String> read, Style style, String incoming, String platform, Lexer lex) {
         var stack = new ArrayDeque<Frame>();
-        var lex = new Lexer();
         int sibling = -1;
         String previous="";
         for (int n=0; n<line; n++) {

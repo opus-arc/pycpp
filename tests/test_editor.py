@@ -7,6 +7,69 @@ import unittest
 
 
 class Editor(unittest.TestCase):
+    def test_paste_layout(self):
+        javac = shutil.which('javac')
+        if not javac:
+            self.skipTest('JDK required')
+        sources = Path(__file__).resolve().parents[1]/'pycppkit/ide/src'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            test = root/'PasteCheck.java'
+            test.write_text(r'''
+package local.pycpp;
+class PasteCheck {
+    static void check(String expected, String text, String prefix, String... lines) {
+        String got=PasteIndent.adjust(text,prefix,"",lines.length,i->lines[i],LineIndent.Style.DEFAULT,-1,0);
+        if (!expected.equals(got)) throw new AssertionError("["+got+"] expected ["+expected+"]");
+    }
+    public static void main(String[] args) {
+        check("    x();\n    y();","x();\ny();","","void f() {");
+        check("    case 2:\n        break;","case 2:\n    break;","","void f() {","    switch (n) {");
+        check("public:\n    void f();","    public:\n        void f();","","class F {");
+        check("      y,\n      z","y,\nz","","run_x(x,");
+        check("x  = 3;\n        // {}\n        y  = 4;","  x  = 3;\n  // {}\n  y  = 4;","        ");
+        check("if (n) {\n\t\t\tgo();\n\t\t}","\tif (n) {\n\t\tgo();\n\t}","\t\t");
+        check("if (n) {\n      go();\n    }","  if (n) {\n\tgo();\n  }","    ");
+        check("if (x) {\n        if (y) {\n        }","if (x) {\n    if (y) {\n    }","    ");
+        check("x();\n    y();\n","    x();\n    y();\n","    ");
+        check("f(a,\n        b);","f(a,\n  b);","      ");
+        check("x();\n    y();\n","x();\n    y();\n","    ");
+        check("/*\n     * body\n     */\n    x();","/*\n * body\n */\nx();","    ");
+        check("x();\n\n    y();\n","x();\n\ny();\n","    ");
+        check("s = \"a\\\n  b\";\n    x();","s = \"a\\\n  b\";\nx();","    ");
+        check("s = \"a\\\n  \\\"b\\\"\\\n c\";\n    x();","s = \"a\\\n  \\\"b\\\"\\\n c\";\nx();","    ");
+        check("if (x) {\n        auto s = R\"(\n t\n)\";\n    }",
+              "if (x) {\n            auto s = R\"(\n t\n)\";\n        }","    ");
+        check("f() {\n    g();\n}","f() {\n            g();\n        }","");
+        String data="  x\n  y\n";
+        check(data,data,"    ","auto txt = u8R\"tag(");
+        check(data,data,"    ","/*");
+        check(data,data,"    ","#define M \\");
+        check(data,data,"// ");
+        check(data,data,"");
+        check(data,data,"auto s = \"");
+        for (int src=0; src<=12; src++) {
+            String pad=" ".repeat(src);
+            String block="if(x) {\n"+pad+"  f(a,\n"+pad+"    b);\n\n"+pad+"}";
+            for (int dst=1; dst<=16; dst++) {
+                String to=" ".repeat(dst);
+                String want="if(x) {\n"+to+"  f(a,\n"+to+"    b);\n\n"+to+"}";
+                check(want,pad+block,to);
+                check(want,block,to);
+                for (int cut=0; cut<=src; cut++) {
+                    String got=PasteIndent.adjust(pad.substring(cut)+block,to,"",0,i->"",
+                        LineIndent.Style.DEFAULT,cut,4);
+                    if (!want.equals(got)) throw new AssertionError("indent "+src+"/"+cut+" -> "+dst);
+                }
+            }
+        }
+    }
+}
+''')
+            subprocess.run([javac, '-proc:none', '-d', root, sources/'LineIndent.java',
+                            sources/'PasteIndent.java', test], check=True)
+            subprocess.run([Path(javac).with_name('java'), '-cp', root, 'local.pycpp.PasteCheck'], check=True)
+
     def test_wrapped_arguments(self):
         javac = shutil.which('javac')
         if not javac:
