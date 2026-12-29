@@ -153,6 +153,11 @@ counter.set_value(191)
 assert counter.value() == 191
 ```
 
+PyCpp 2.1 supports [synchronous function pointer callbacks](NATIVE.md#synchronous-callbacks),
+public nested scoped enums and static methods with a defaulted enum template
+parameter. A matching free function or static method from the same extension
+can run directly in C++ during a callback.
+
 PyCpp 1.5 supports keyword arguments, overloads, public fields and nested
 STL containers in the same binding. See
 [bulk conversion](NATIVE.md#measuring-one-bulk-call) for numeric inputs and

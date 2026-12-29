@@ -33,6 +33,112 @@ class Native(unittest.TestCase):
         self.cmd(sys.executable, '-X', 'dev', '-c', 'import cpp, sys\n' + textwrap.dedent(code))
         ast.parse(self.stub.read_text())
 
+    def test_function_pointers(self):
+        self.h.write_text("""
+#include <vector>
+using Row = std::vector<double>;
+inline double first(const Row& v) { return v.at(0); }
+class Sampler {
+    using Score = double (*)(const Row&);
+public:
+    enum class Mode { Once = 3, Twice = 7 };
+    static double last(const Row& v) { return v.back(); }
+    static bool native(Score fn) { return fn == first || fn == last; }
+    static double sample(Score fn, Row data, Mode mode = Mode::Twice, double step = 0.5) {
+        double a = fn(data);
+        if (mode == Mode::Once) return a;
+        data.at(0) += step;
+        return a + fn(data);
+    }
+    template<Mode mode = Mode::Twice>
+    static double apply(Score fn, const Row& data, double factor = 1.0) {
+        if constexpr (mode == Mode::Once) return fn(data);
+        return factor * (fn(data) + fn(data));
+    }
+    template<Mode mode = Mode::Once, typename Fn>
+    static double forward(Fn&& metric, const Row& data) {
+        if constexpr (mode == Mode::Twice) return metric(data) * 2;
+        return metric(data);
+    }
+    Mode echo(Mode m) const { return m; }
+};
+class Transform {
+public:
+    enum class Mode { Raw, Square };
+    template<Mode mode = Mode::Square, typename Operation>
+    static Row run(Operation&& op, const Row& data, double scale = 1.0) {
+        Row copy = data;
+        const double base = op(data);
+        copy.at(0) += 1;
+        const double next = op(copy);
+        if constexpr (mode == Mode::Raw) return {base, next};
+        return {scale * base * base, scale * next * next};
+    }
+};
+inline int combine(int (*f)(int), int (*g)(int), int n) { return f(n) - g(n); }
+inline void send(void (*f)(int, double), int (*source)()) { f(source(), 2.5); }
+inline int pick(int (*f)(int)) { return f(4); }
+inline int pick(int x) { return -x; }
+""")
+        self.check("""
+            import array, gc, inspect, unittest, weakref
+            raises = unittest.TestCase().assertRaises
+            S = cpp.Sampler
+            mode = S.Mode
+            assert mode.__qualname__ == 'Sampler.Mode'
+            assert S().echo(mode.Once) is mode.Once
+            assert S.sample(cpp.first, [3, 1]) == 6.5
+            assert S.sample(S.last, [3, 1]) == 2
+            assert S.native(cpp.first) and S.native(S.last) and not S.native(sum)
+            assert S.sample(data=array.array('d',[2, 3]), fn=sum, step=1) == 11
+            assert S.sample(sum, [2, 3], mode.Once) == 5
+            assert list(inspect.signature(S.sample).parameters) == ['fn','data','mode','step']
+            assert S.apply(sum, [1, 2]) == 6 and S.apply(cpp.first, [2], 3) == 12
+            assert S.apply(fn=sum, data=[1, 2], mode=mode.Once) == 3
+            assert S.apply(sum, [1, 2], 0.5, mode.Twice) == 3
+            with raises(TypeError): S.apply(sum, [1], mode=7)
+            assert list(inspect.signature(S.apply).parameters) == ['fn','data','factor','mode']
+            assert S.forward(sum, [2, 3]) == 5
+            assert S.forward(cpp.first, [2, 3], mode.Twice) == 4
+            T = cpp.Transform
+            assert T.run(sum, [2, 3]) == [25, 36]
+            assert T.run(cpp.first, [2, 3], 0.5) == [2, 4.5]
+            assert T.run(lambda r: r[0], [2], mode=T.Mode.Raw) == [2, 3]
+            with raises(TypeError): T.run(sum, [1], mode=mode.Once)
+            seen = []
+            class Score:
+                def __call__(self, data):
+                    seen.append(data)
+                    assert S.sample(len, [1, 2]) == 4
+                    return data[0]
+            score = Score()
+            ref = weakref.ref(score)
+            assert S.sample(score, [3]) == 6.5
+            assert seen == [[3], [3.5]] and seen[0] is not seen[1]
+            del score
+            gc.collect()
+            assert ref() is None
+            assert cpp.combine(lambda x: x*4, lambda x: x+1, 3) == 8
+            result = []
+            cpp.send(lambda a, b: result.append((a, b)), lambda: 6)
+            assert result == [(6, 2.5)]
+            assert cpp.pick(lambda x: x*2) == 8 and cpp.pick(3) == -3
+            error = ValueError('from a callback')
+            def fail(v): raise error
+            with raises(ValueError) as ctx: S.sample(fail, [1])
+            assert ctx.exception is error
+            for bad in (None, 42, lambda: 4, lambda v: object()):
+                with raises(TypeError): S.sample(bad, [1])
+            with raises(TypeError): S.sample(sum, [1], mode=3)
+            assert S.sample(sum, [1]) == 2.5
+        """)
+        stub = self.stub.read_text()
+        self.assertIn('fn: _Callable[[list[float]], float]', stub)
+        self.assertIn('mode: Sampler.Mode = Sampler.Mode.Twice', stub)
+        self.assertIn('op: _Callable[[list[float]], float]', stub)
+        self.assertIn('mode: Transform.Mode = Transform.Mode.Square', stub)
+        self.assertIn('f: _Callable[[int, float], None]', stub)
+
     def test_numeric_dictionaries(self):
         self.h.write_text("""
 #include "tools/pycpp.hpp"
@@ -1123,7 +1229,14 @@ class Sample { public: double eval(double x) { return affine(x); } };
         for decl in ('class A { A(); };', 'struct A { ~A() = delete; };',
                      'struct A { int get(int id) &&; };', 'struct A { int* data(); };',
                      'struct A { int f(); static int f(int x); };', 'struct A { int f(int x=1+2); };',
-                     'struct A { int begin(); };', 'struct A { int* public_data; };'):
+                     'struct A { int begin(); };', 'struct A { int* public_data; };',
+                     'int use(int (*fn)(int&));', 'int use(int (*fn)(int, ...));',
+                     'int use(int (*fn)(int) noexcept);', 'int use(int (*fn)(int)) noexcept;',
+                     'int use(int& (*fn)(int));', 'int use(int (*fn)(int*));',
+                     'struct A { template<int N = 1> static int run(); };',
+                     'struct A { template<class T> static T run(T x); };',
+                     'struct A { enum class M { X }; template<M m=M::X, class F> '
+                     'static int run(F&& f) { return f(2) + f(2,3); } };'):
             with self.subTest(decl=decl):
                 self.h.write_text(decl)
                 self.assertIn('api.hpp', self.cmd(CLI, 'sync', fail=True))

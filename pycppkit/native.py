@@ -1,5 +1,6 @@
 """Generate CPython functions, type slots and stubs from Clang cursors."""
 from dataclasses import dataclass
+from functools import cached_property
 import ast
 import json
 import keyword
@@ -7,7 +8,8 @@ import math
 import re
 from pathlib import Path
 
-from clang.cindex import AccessSpecifier as Access, CursorKind as K, RefQualifierKind, TokenKind, TypeKind
+from clang.cindex import (AccessSpecifier as Access, CursorKind as K, ExceptionSpecificationKind,
+                          RefQualifierKind, TokenKind, TypeKind)
 
 INTEGERS = {'char', 'int', 'long', 'long long', 'short', 'unsigned int', 'unsigned long',
             'unsigned long long', 'unsigned short', 'signed char', 'unsigned char'}
@@ -61,7 +63,7 @@ def value_type(t, c, *, key=False, nested=False):
     if name in VALUES and t.kind in (TypeKind.RECORD, TypeKind.ENUM):
         if key and not VALUES[name][1]:
             reject(c, f'{name} is not an immutable Python key. Use a tuple of its fields')
-        return name,name
+        return name, name.replace('::', '.')
     tag = name.partition('<')[0]
     family = tag.removeprefix('std::') if tag.startswith('std::') else ''
     if key and family in MUTABLE:
@@ -136,8 +138,88 @@ def value_type(t, c, *, key=False, nested=False):
     reject(c, f'unsupported type {t.spelling!r}')
 
 
+def callback_signature(p, result, parameters):
+    if p.semantic_parent.type.get_canonical().get_exception_specification_kind() != ExceptionSpecificationKind.NONE:
+        reject(p, 'Python callback errors cannot propagate through noexcept')
+    if result.kind in (TypeKind.LVALUEREFERENCE, TypeKind.RVALUEREFERENCE):
+        reject(p, 'callbacks must return a value or void')
+    if result.kind == TypeKind.VOID:
+        ret, hint = 'void', 'None'
+    else:
+        ret, hint = value_type(result, p, nested=True)
+    args, hints = [], []
+    for t, ref in parameters:
+        kind, annotation = value_type(t, p, nested=True)
+        args.append(f'const {kind} &' if ref else kind)
+        hints.append(annotation)
+    kind = f'{ret} (*)({", ".join(args)})'
+    CALLBACKS[kind] = f'{ret} ({", ".join(args)})'
+    return kind, f'_Callable[[{", ".join(hints)}], {hint}]'
+
+
+def callback_type(fn, p):
+    parent = p.semantic_parent
+    if parent.kind not in (K.FUNCTION_DECL, K.CXX_METHOD, K.FUNCTION_TEMPLATE) or fn.is_function_variadic():
+        reject(p, 'callbacks require a synchronous function or method and a non-variadic signature')
+    if fn.get_exception_specification_kind() != ExceptionSpecificationKind.NONE:
+        reject(p, 'Python callback errors cannot propagate through noexcept')
+    parameters = []
+    for t in fn.argument_types():
+        ref = t.kind == TypeKind.LVALUEREFERENCE
+        if ref:
+            t = t.get_pointee()
+            if not t.is_const_qualified():
+                reject(p, 'callback parameters must be values or const references')
+        if t.kind == TypeKind.RVALUEREFERENCE:
+            reject(p, 'callback parameters must be values or const references')
+        parameters.append((t, ref))
+    return callback_signature(p, fn.get_result(), parameters)
+
+
+def forwarded_callback(p):
+    """Resolve F&& from calls to this parameter, without depending on its name."""
+    method = p.semantic_parent
+    calls = [c for c in method.walk_preorder() if c.kind == K.CALL_EXPR and c.referenced == p]
+
+    def shape(t):
+        if t.kind == TypeKind.LVALUEREFERENCE:
+            t = t.get_pointee()
+        return t.get_canonical().spelling.removeprefix('const ')
+
+    shapes = {tuple(shape(a.type) for a in c.get_arguments()) for c in calls}
+    if len(shapes) != 1:
+        reject(p, 'expected one consistent call signature for the forwarded callback')
+    args = shapes.pop()
+    results = {shape(c.semantic_parent.type): c.semantic_parent.type.get_canonical() for c in calls
+               if c.semantic_parent and c.semantic_parent.kind == K.VAR_DECL}
+    # Prefer an explicit function pointer alias whose parameters match all uses.
+    aliases = {}
+    for child in method.semantic_parent.get_children():
+        if child.kind not in (K.TYPE_ALIAS_DECL, K.TYPEDEF_DECL):
+            continue
+        t = child.type.get_canonical()
+        if t.kind != TypeKind.POINTER:
+            continue
+        fn = t.get_pointee()
+        if (fn.kind == TypeKind.FUNCTIONPROTO and tuple(map(shape, fn.argument_types())) == args
+                and (not results or set(results) == {shape(fn.get_result())})):
+            aliases[fn.spelling] = fn
+    if len(aliases) == 1:
+        return callback_type(next(iter(aliases.values())), p)
+    # Without an alias require an explicit result type at a direct initialization.
+    if aliases or len(results) != 1 or next(iter(results)) not in FLOATS | INTEGERS | {'bool'}:
+        reject(p, 'cannot infer callback result. Declare a matching function pointer alias in the class')
+    parameters = [(a.type.get_canonical(), a.type.get_canonical().kind == TypeKind.RECORD)
+                  for a in calls[0].get_arguments()]
+    return callback_signature(p, next(iter(results.values())), parameters)
+
+
 def convert(t, c):
-    if c.kind in (K.FUNCTION_DECL, K.CXX_METHOD) and any(
+    if c.kind == K.PARM_DECL:
+        canonical = t.get_canonical()
+        if canonical.kind == TypeKind.POINTER and canonical.get_pointee().kind == TypeKind.FUNCTIONPROTO:
+            return callback_type(canonical.get_pointee(), c)
+    if c.kind in (K.FUNCTION_DECL, K.CXX_METHOD, K.FUNCTION_TEMPLATE) and any(
             a.kind == K.ANNOTATE_ATTR and a.spelling == 'pycpp:buffer' for a in c.get_children()):
         result = t.get_canonical()
         name = result.spelling
@@ -160,7 +242,9 @@ def output(t, expr):
     return f'return detail::to({expr});'
 
 
-def argument(kind, item):
+def argument(kind, item, index=0):
+    if kind in CALLBACKS:
+        return f'detail::Callback<{kind}, {index}>({item}).get()'
     if kind.startswith('std::span<'):
         return f'detail::SpanInput<{kind}>({item}).get()'
     convert = 'integer' if kind in INTEGERS else 'from'
@@ -311,12 +395,23 @@ def result_lookup(m, lookups, members):
 # unit. Never use module attributes for native layout checks at call time.
 VALUES = {}
 VARIANTS = {}
+CALLBACKS = {}
+NATIVE_TARGETS = []
 
 
 def discover_values(declarations, refs):
     VALUES.clear()
     VARIANTS.clear()
+    CALLBACKS.clear()
+    NATIVE_TARGETS.clear()
     for c in declarations:
+        if c.kind in (K.CLASS_DECL, K.STRUCT_DECL) and c.is_definition():
+            for e in c.get_children():
+                if (e.kind == K.ENUM_DECL and e.access_specifier == Access.PUBLIC
+                        and e.is_definition() and e.is_scoped_enum()):
+                    name = e.type.get_canonical().spelling
+                    VALUES[name] = (len(refs), True)
+                    refs.append(name)
         enum = c.kind == K.ENUM_DECL and c.is_scoped_enum()
         if c.kind != K.STRUCT_DECL and not enum:
             continue
@@ -338,13 +433,14 @@ def value_support():
     return '\n'.join(code) + '\n}\n'
 
 
-def enumeration(c):
+def enumeration(c, owner=None):
     name = identifier(c)
-    if name not in VALUES:
+    qualified = c.type.get_canonical().spelling
+    if qualified not in VALUES:
         reject(c, 'use a complete scoped enum class')
-    slot = VALUES[name][0]
+    slot = VALUES[qualified][0]
     stub = [f'class {name}(_Enum):']
-    fn = f'pycpp_enum_{name}'
+    fn = f'pycpp_enum_{slot}'
     code = [f'static int {fn}(PyObject* m) {{', '    using namespace pycpp_detail;',
             '    Owned values(PyDict_New());']
     for item in c.get_children():
@@ -352,11 +448,12 @@ def enumeration(c):
             continue
         key = identifier(item)
         stub.append(f'    {key} = {item.enum_value}')
-        code.append(f'    {{ Owned v(to(static_cast<std::underlying_type_t<::{name}>>(::{name}::{key})));'
+        code.append(f'    {{ Owned v(to(static_cast<std::underlying_type_t<::{qualified}>>(::{qualified}::{key})));'
                     f' if (PyDict_SetItemString(values.p, "{key}", v.p) < 0) return -1; }}')
     if len(stub)==1:
         stub.append('    ...')
-    code.append(f'    return publish_enum(m, "{name}", {slot}, values.p);\n}}')
+    parent = f', "{owner}"' if owner else ''
+    code.append(f'    return publish_enum(m, "{name}", {slot}, values.p{parent});\n}}')
     return '\n'.join(stub)+'\n', '\n'.join(code)+'\n', [fn+'(m)'], []
 
 
@@ -388,9 +485,11 @@ def matches_hint(hint, item):
     check = {'int':'PyLong_Check', 'str':'PyUnicode_Check', 'float':'PyFloat_Check',
              'bool':'PyBool_Check', 'list':'PyList_Check', '_List':'PyList_Check',
              'dict':'PyDict_Check', 'tuple':'PyTuple_Check', 'set':'PyAnySet_Check',
-             '_Buffer':'detail::span_input', 'complex':'PyComplex_Check'}.get(base)
-    if base in VALUES:
-        return f'(reinterpret_cast<PyObject*>(Py_TYPE({item})) == detail::ValueScope::type({VALUES[base][0]}))'
+             '_Buffer':'detail::span_input', 'complex':'PyComplex_Check',
+             '_Callable':'PyCallable_Check'}.get(base)
+    value = base.replace('.', '::')
+    if value in VALUES:
+        return f'(reinterpret_cast<PyObject*>(Py_TYPE({item})) == detail::ValueScope::type({VALUES[value][0]}))'
     if check:
         return f'({check}({item})' + (f' && !PyBool_Check({item})' if hint == 'int' else '') + ')'
     return 'true'
@@ -416,7 +515,8 @@ def variant_support():
 
 def signature(name, m, receiver):
     tokens = list(receiver)
-    tokens.extend(arg + ('=' + d[1] if d else '') for (arg, _, _), d in zip(m.args, m.defaults))
+    # An enum default has separate C++, stub and literal-only text spellings.
+    tokens.extend(arg + ('=' + d[-1] if d else '') for (arg, _, _), d in zip(m.args, m.defaults))
     return json.dumps(name + '(' + ', '.join(tokens) + ')\n--\n\n')
 
 
@@ -435,10 +535,10 @@ def invocation(m, items, owner, constructor):
             prefix.append(f'detail::SpanInput<{kind}> input{i}({item});')
             params.append(f'input{i}.get()')
             continue
-        value = argument(kind, item)
+        value = argument(kind, item, i)
         if d:
             value = f'({item} ? {value} : static_cast<{kind}>({d[0]}))'
-        if borrowed:
+        if borrowed and kind not in CALLBACKS:
             prefix.append(f'auto v{i} = {value};')
             value = f'std::move(v{i})'
         params.append(value)
@@ -449,16 +549,28 @@ def invocation(m, items, owner, constructor):
     if isinstance(m.result, Lookup) and m.name == m.result.name:
         return f'return {m.result.cpp}::make(self, {items[0]});'
     target = '::' if not owner else f'::{owner}::' if m.static else 'B::get(self).'
+    if m.source.kind == K.FUNCTION_TEMPLATE:
+        # Select the specialization once, before entering the C++ computation.
+        option = m.args[-1][1]
+        prefix.append(f'switch ({params.pop()}) {{')
+        for key in m.template.choices:
+            value = f'::{option}::{key}'
+            expr = f'{target}{m.source.spelling}<{value}>({", ".join(params)})'
+            prefix.append(f'case {value}: {{ {call_result(m, expr)} }}')
+        prefix.append('default: detail::type_error("invalid enum template argument"); }')
+        return ' '.join(prefix)
     expr = f'{target}{m.source.spelling}({", ".join(params)})'
+    return ' '.join([*prefix, call_result(m, expr)])
+
+
+def call_result(m, expr):
     if isinstance(m.result, Lookup):
-        body = f'return {m.result.cpp}::from_pointer(self, {expr});'
-    elif isinstance(m.result, Member):
-        body = f'return detail::member_{m.result.index}(self, {expr});'
-    elif m.hint == 'memoryview':
-        body = f'return detail::vector_buffer({expr});'
-    else:
-        body = expr+'; Py_RETURN_NONE;' if m.result == 'void' else output(m.source.result_type, expr)
-    return ' '.join([*prefix, body])
+        return f'return {m.result.cpp}::from_pointer(self, {expr});'
+    if isinstance(m.result, Member):
+        return f'return detail::member_{m.result.index}(self, {expr});'
+    if m.hint == 'memoryview':
+        return f'return detail::vector_buffer({expr});'
+    return expr+'; Py_RETURN_NONE;' if m.result == 'void' else output(m.source.result_type, expr)
 
 
 def dispatch(group, owner=None, constructor=False, call_slot=False):
@@ -534,6 +646,10 @@ def wrapper(owner, group):
     first = group[0]
     n = first.name
     fn = ('call_' if owner else 'pycpp_free_') + n
+    if len(group) == 1 and (not owner or first.static) and first.source.kind != K.FUNCTION_TEMPLATE:
+        wrapper_name = f'pycpp_bind_{owner}::{fn}' if owner else fn
+        target = f'::{owner}::{n}' if owner else f'::{n}'
+        NATIVE_TARGETS.append((first.source, wrapper_name, target))
     flag = 'METH_FASTCALL | METH_KEYWORDS'
     params = 'PyObject* const* args, Py_ssize_t n, PyObject* kw'
     receiver = ['$module','/'] if not owner else ['$self','/']
@@ -567,6 +683,13 @@ def wrapper(owner, group):
 
 
 @dataclass
+class EnumTemplate:
+    params: list
+    choices: tuple
+    callback: object
+
+
+@dataclass
 class Method:
     source: object
     name: str
@@ -575,9 +698,12 @@ class Method:
     hint: str
     static: bool = False
     aggregate: bool = False
+    template: EnumTemplate | None = None
 
-    @property
+    @cached_property
     def defaults(self):
+        if self.template:
+            return [literal(p) for p in self.template.params]
         if self.aggregate or self.source.kind not in (K.CONSTRUCTOR, K.FUNCTION_DECL, K.CXX_METHOD):
             return [None]*len(self.args)
         return [literal(p) for p in self.source.get_arguments()]
@@ -595,7 +721,33 @@ class Method:
         return ('' if free else '    ') + f'def {name or self.name}({", ".join(args)}) -> {self.hint}: ...'
 
     def unpack(self, items):
-        return ', '.join(argument(kind, item) for (_, kind, _), item in zip(self.args, items))
+        return ', '.join(argument(kind, item, i) for i, ((_, kind, _), item) in enumerate(zip(self.args, items)))
+
+
+def template_parameters(m):
+    """Expose a finite, defaulted enum selector after the ordinary arguments."""
+    children = list(m.get_children())
+    params = [p for p in children if p.kind == K.PARM_DECL]
+    options = [p for p in children if p.kind in (K.TEMPLATE_TYPE_PARAMETER,
+               K.TEMPLATE_NON_TYPE_PARAMETER, K.TEMPLATE_TEMPLATE_PARAMETER)]
+    callback = None
+    if len(options) == 2 and options[1].kind == K.TEMPLATE_TYPE_PARAMETER:
+        tp = options.pop().type.get_canonical()
+        matches = [p for p in params if p.type.kind == TypeKind.RVALUEREFERENCE
+                   and p.type.get_pointee().get_canonical() == tp]
+        if len(matches) != 1:
+            reject(m, 'expected a single deducible forwarding reference for the callback')
+        callback = matches[0]
+    if (not m.is_static_method() or len(options) != 1 or options[0].kind != K.TEMPLATE_NON_TYPE_PARAMETER
+            or options[0].type.get_canonical().kind != TypeKind.ENUM
+            or options[0].type.get_canonical().spelling not in VALUES or not literal(options[0])):
+        reject(m, 'expected a static method template with one defaulted scoped enum parameter')
+    option = options[0]
+    decl = option.type.get_canonical().get_declaration().get_definition()
+    choices = {e.enum_value: identifier(e) for e in decl.get_children() if e.kind == K.ENUM_CONSTANT_DECL}
+    if not choices:
+        reject(option, 'expected at least one enum value')
+    return EnumTemplate([*params, option], tuple(choices.values()), callback)
 
 
 def describe(c, offset, members):
@@ -616,6 +768,8 @@ def describe(c, offset, members):
             aggregate = False
         if m.kind == K.DESTRUCTOR and (m.access_specifier != Access.PUBLIC or m.is_deleted_method()):
             reject(m, 'destructor must be public and usable')
+        if m.kind == K.ENUM_DECL and m.type.get_canonical().spelling in VALUES:
+            continue
         if m.kind in (K.CXX_ACCESS_SPEC_DECL, K.TYPE_ALIAS_DECL, K.TYPEDEF_DECL) or m.access_specifier != Access.PUBLIC:
             continue
         if m.kind == K.DESTRUCTOR:
@@ -628,14 +782,14 @@ def describe(c, offset, members):
                           'Use private storage or a separate header')
             fields.append((m,field,*convert(m.type,m)))
             continue
-        if m.kind not in (K.CXX_METHOD, K.CONSTRUCTOR):
+        if m.kind not in (K.CXX_METHOD, K.CONSTRUCTOR, K.FUNCTION_TEMPLATE):
             reject(m, 'expected an ordinary public method or value field')
         if (m.is_deleted_method() or m.type.is_function_variadic() or
                 (m.kind == K.CXX_METHOD and m.is_virtual_method())):
             reject(m, 'expected a concrete non-variadic method')
         if m.type.get_ref_qualifier() == RefQualifierKind.RVALUE:
             reject(m, 'a Python instance cannot call an rvalue-only method')
-        static = m.kind == K.CXX_METHOD and m.is_static_method()
+        static = m.kind != K.CONSTRUCTOR and m.is_static_method()
         if m.spelling in ('begin', 'end') and not static:
             if list(m.get_arguments()) or m.spelling in iterators:
                 reject(m, 'expected a single pair of zero-argument begin/end methods')
@@ -643,10 +797,14 @@ def describe(c, offset, members):
             continue
         n = '__init__' if m.kind == K.CONSTRUCTOR else OPERATORS.get(m.spelling) or identifier(m)
         args = []
-        for p in m.get_arguments():
+        template = template_parameters(m) if m.kind == K.FUNCTION_TEMPLATE else None
+        for p in template.params if template else m.get_arguments():
             arg = identifier(p)
             if arg == 'self':
                 reject(p, 'self is reserved')
+            if template and p == template.callback:
+                args.append((arg, *forwarded_callback(p)))
+                continue
             decl = pointer_target(p.type)
             if decl:
                 if decl.get_usr() not in lookups:
@@ -671,7 +829,7 @@ def describe(c, offset, members):
         else:
             result, hint = ((name, repr(name)) if n in ARITHMETIC and m.result_type.spelling == name
                             else convert(m.result_type, m))
-        method = Method(m, n, args, result, hint, static)
+        method = Method(m, n, args, result, hint, static, template=template)
         if n in methods and (n.startswith('_') or methods[n][0].static != static or ref or
                               isinstance(methods[n][0].result,(Member,Lookup))):
             reject(m,'cannot overload a protocol, borrowed result or mixed static/instance method')
@@ -744,11 +902,18 @@ def render(c, names, refs, members):
         stub.extend([f'class {ref.alias}:', '    @property', '    def key(self) -> int: ...', ''])
         installs.append(f'{ns}::{ref.cpp}::publish(m, "{ref.alias}")')
     stub.append(f'class {name}:')
+    enum_code, enum_installs = [], []
+    for e in c.get_children():
+        if e.kind == K.ENUM_DECL and e.is_definition() and e.type.get_canonical().spelling in VALUES:
+            decl, impl, calls, _ = enumeration(e, name)
+            stub.extend('    ' + line for line in decl.splitlines())
+            enum_code.append(impl)
+            enum_installs.extend(calls)
     for method in ctors:
         if len(ctors)>1:
             stub.append('    @_overload')
         stub.append(method.stub())
-    code = [f"""namespace {ns} {{
+    code = [*enum_code, f"""namespace {ns} {{
 namespace detail = ::pycpp_detail;
 using B = detail::Box<::{name}>;
 static PyObject* construct(PyTypeObject* type, PyObject* const* args, Py_ssize_t n, PyObject* kw, bool kw_dict) {{
@@ -898,6 +1063,7 @@ static PyObject* create(PyTypeObject* type, PyObject* tuple, PyObject* kw) {{
     attach = VALUES or lookups or any(view.owner == name for view in members.values())
     publish = 'publish<true>' if attach else 'publish'
     installs.append(f'{ns}::B::{publish}(m, "{name}", {ns}::slots, {ns}::B::fast_new<{ns}::construct>)')
+    installs.extend(enum_installs)
     if name in VALUES:
         installs.append(f'pycpp_detail::remember_type(m,"{name}",{VALUES[name][0]})')
     installs.extend(field_installs)
@@ -918,6 +1084,12 @@ def literal(p):
         return spelling, 'None'
     if spelling in ('true', 'false'):
         return spelling, spelling.title()
+    t = p.type.get_canonical()
+    if t.kind == TypeKind.ENUM and t.spelling in VALUES:
+        for node in p.get_children():
+            if node.kind == K.DECL_REF_EXPR and node.referenced.kind == K.ENUM_CONSTANT_DECL:
+                key = identifier(node.referenced)
+                return t.spelling + '::' + key, t.spelling.replace('::', '.') + '.' + key, '...'
     if len(parts) == 1 and spelling.startswith('"'):
         # Clang escapes non-ASCII UTF-8 bytes as octal in the literal cursor.
         for node in p.walk_preorder():
@@ -963,6 +1135,23 @@ def function(cursors):
     return '\n'.join(stubs), fn, entry, types
 
 
+def native_callbacks():
+    # Compare the actual CPython entry point, never a user-controlled name.
+    # Only an exact, unambiguous signature can skip the Python round trip.
+    code = ['namespace pycpp_detail {',
+            'template<class F> F native_callback(PyObject* f) noexcept {',
+            '    if (!PyCFunction_Check(f)) return nullptr;']
+    signatures = {sig: kind for kind, sig in CALLBACKS.items()}
+    for cursor, wrapper_name, target in NATIVE_TARGETS:
+        kind = signatures.get(cursor.type.get_canonical().spelling)
+        if kind:
+            code.append(f'    if constexpr (std::is_same_v<F, {kind}>) {{')
+            code.append(f'        if (PyCFunction_GET_FUNCTION(f) == reinterpret_cast<PyCFunction>(&::{wrapper_name}))')
+            code.append(f'            return &{target};')
+            code.append('    }')
+    return '\n'.join(code) + '\n    return nullptr;\n}\n}\n'
+
+
 def emit(classes, functions, refs, members):
     ref_count = len(refs)
     stubs, code, installs, methods = [], [], [], []
@@ -987,6 +1176,8 @@ def emit(classes, functions, refs, members):
                 '    _Buffer = memoryview | _Array | bytes | bytearray\n' + stub)
     if '_ClassVar[' in stub:
         stub = 'from typing import ClassVar as _ClassVar\n' + stub
+    if CALLBACKS:
+        stub = 'from typing import Callable as _Callable\n' + stub
     if '(_Enum)' in stub:
         stub = 'from enum import Enum as _Enum\n' + stub
     if '@_overload' in stub:
@@ -1036,6 +1227,9 @@ template<> inline constexpr const char* buffer_format<std::complex<double>> = "Z
         support += Path(__file__).with_name('values.hpp').read_text() + value_support()
     if VARIANTS:
         support += variant_support()
+    if CALLBACKS:
+        support += Path(__file__).with_name('callback.hpp').read_text()
+        code.append(native_callbacks())
     cpp = support + '\n'.join(code) + """
 static PyMethodDef pycpp_functions[] = {
     """ + ',\n    '.join(methods) + """

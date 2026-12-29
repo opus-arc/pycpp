@@ -23,6 +23,51 @@ separate function. A boolean parameter now requires a Python bool. Pass str
 for std::string. Out-of-range integers raise OverflowError. Native classes and
 functions share the same argument conversion and C++ exception handling.
 
+### Synchronous callbacks
+
+A function pointer such as `double (*)(const std::vector<double>&)` accepts
+a Python callable. Each call receives an independent `list[float]`. The return
+value is converted to `double`. You can also pass an unambiguous free function
+or static method from the same extension. For an exact C++ signature match,
+PyCpp passes its native address directly.
+
+Use callbacks only within the enclosing call, on its original thread with the
+GIL held. Do not store these pointers. Allow exceptions to unwind to the
+binding so Python receives the original exception. Parameters can be supported
+values or const references. Return a value or `void`. Variadic and `noexcept`
+callbacks are excluded.
+
+Public nested scoped enums keep their class name in Python. A static method
+template with one defaulted scoped enum parameter exposes that selector after
+the ordinary parameters. PyCpp compiles one specialization per distinct value.
+The template can also take a trailing type parameter for a forwarded callback
+such as `template<Mode mode = Mode::Raw, typename F>` with `F&& score`.
+Use a consistent argument signature in every direct call. Declare a matching
+function pointer alias in the class or initialize a numeric local directly
+from the callback, for example `const double result = score(row);`.
+
+```cpp
+#include <vector>
+struct Sample {
+    enum class Mode { Raw, Squared };
+    using Score = double (*)(const std::vector<double>&);
+    template<Mode mode = Mode::Raw>
+    static double evaluate(Score score, const std::vector<double>& row) {
+        double result = score(row);
+        if constexpr (mode == Mode::Squared) return result * result;
+        return result;
+    }
+};
+```
+
+```python
+assert cpp.Sample.evaluate(sum, [2, 3]) == 5
+assert cpp.Sample.evaluate(sum, [2, 3], mode=cpp.Sample.Mode.Squared) == 25
+```
+
+The generated stub shows the exact enum default. CPython's builtin text
+signature displays it as `...`.
+
 ## Classes
 
 Declare a top-level concrete class or struct in an existing public header. Define methods

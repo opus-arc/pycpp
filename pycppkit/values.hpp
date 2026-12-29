@@ -51,12 +51,25 @@ inline int remember_type(PyObject* module, const char* name, size_t slot) {
     return 0;
 }
 
-inline int publish_enum(PyObject* module, const char* name, size_t slot, PyObject* values) {
+inline int publish_enum(PyObject* module, const char* name, size_t slot, PyObject* values,
+                        const char* owner = nullptr) {
     Owned lib(PyImport_ImportModule("enum"));
     Owned factory(PyObject_GetAttrString(lib.p, "Enum"));
     Owned cls(PyObject_CallFunction(factory.p, "sO", name, values));
     Owned module_name(PyModule_GetNameObject(module));
     if (PyObject_SetAttrString(cls.p, "__module__", module_name.p) < 0) return -1;
+    if (owner) {
+        Owned parent(PyObject_GetAttrString(module, owner));
+        if (!PyType_Check(parent.p)) type_error("invalid nested enum owner");
+        Owned path(PyUnicode_FromFormat("%s.%s", owner, name));
+        if (PyObject_SetAttrString(cls.p, "__qualname__", path.p) < 0) return -1;
+        auto* type = reinterpret_cast<PyTypeObject*>(parent.p);
+        if (PyDict_SetItemString(type->tp_dict, name, cls.p) < 0) return -1;
+        PyType_Modified(type);
+        auto** types = static_cast<PyObject**>(PyModule_GetState(module));
+        Py_XSETREF(types[slot], cls.release());
+        return 0;
+    }
     if (PyObject_SetAttrString(module, name, cls.p) < 0) return -1;
     return remember_type(module, name, slot);
 }
