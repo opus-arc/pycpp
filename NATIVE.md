@@ -17,9 +17,11 @@ A function with arguments uses CPython METH_FASTCALL with METH_KEYWORDS.
 Positional calls read the argument array directly. Keyword calls also match
 names and check for missing, duplicate or unexpected arguments. Functions
 without arguments use METH_NOARGS. Names and literal defaults appear in both
-the .pyi file and inspect.signature. Defaults can be simple decimal numbers,
-booleans or ordinary UTF-8 string literals. Put computed defaults behind a
-separate function. A boolean parameter now requires a Python bool. Pass str
+the .pyi file and inspect.signature. Computed defaults appear as `...`.
+When omitted, C++ evaluates them at call time in the selected specialization.
+Supply a computed argument explicitly if you pass a later ordinary argument
+by keyword. Template selectors can still be passed independently. A boolean
+parameter requires a Python bool. Pass str
 for std::string. Out-of-range integers raise OverflowError. Native classes and
 functions share the same argument conversion and C++ exception handling.
 
@@ -140,7 +142,7 @@ The type owns its C++ value in place. There is no Python method forwarding layer
 
 Named methods remain callable except for the iterator pair, which only generates
 `__iter__`. Ordinary methods, static methods and constructors accept keyword arguments
-and simple literal defaults. The dedicated single-`pycpp::Int` handle path and Python
+and trailing defaults. The dedicated single-`pycpp::Int` handle path and Python
 protocol slots keep positional arguments. Operator operands use the same class by
 value or const reference. Equality disables identity hashing.
 
@@ -149,7 +151,8 @@ comparisons and unary signs. A single implicit numeric constructor enables
 mixed arithmetic and comparisons in both orders, including `3 - x` and
 `x < 2.0`, and numeric operands for compound assignment. Inline
 named friends taking the enclosing type are available as free functions such
-as `cpp.sin(x)`. The generated call uses C++ argument-dependent lookup.
+as `cpp.sin(x)`. An inline friend `C pow(const C&, double)` also enables
+`x ** 2` and `pow(x, 0.5)`. The generated call uses C++ argument-dependent lookup.
 
 ### Fields and value types
 

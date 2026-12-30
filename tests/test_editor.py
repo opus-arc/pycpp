@@ -182,6 +182,21 @@ class IndentCheck {
         check(4,"v","void f() {","    auto values = {1, 2};");
         check(4,"e","void f() {","    if (true) {","        a();","    }");
         check(0,"}","void f() {","    std::vector<std::pair<int,int>> x;");
+        check(8,"r","void f() {","    if constexpr (mode == Mode::First) // detail");
+        check(8,"r","void f() {","    if constexpr (ok(","            x))");
+        check(8,"r","void f() {","    if (ok)","        // note");
+        check(4,"{","void f() {","    if (ok)");
+        check(4,"r","void f() {","    if (a) f();");
+        check(4,"r","void f() {","    if (a)","        return;");
+        check(8,"r","void f() {","    if (b) {","    } else if constexpr (check(a))");
+        check(8,"r","void f() {","    else");
+        check(8,"r","void f() {","    for (int i=0; i<n; ++i)");
+        check(8,"r","void f() {","    while (test())");
+        check(4,"r","void f() {","    f(1); // if (ok)");
+        check(4,"r","void f() {","    auto t = \"if (ok)\";");
+        for (var line : new String[]{"// /**","auto s = \"/*","auto r = R\"(/**","    /* end */"})
+            if (LineIndent.comment(0,i->"",line,"",false,LineIndent.Style.DEFAULT)!=null)
+                throw new AssertionError(line);
     }
 }
 ''')

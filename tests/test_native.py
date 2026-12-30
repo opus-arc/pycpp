@@ -455,6 +455,41 @@ inline Row edit(void (*fill)(const Row&, Row&), const Row& row) {
         self.assertIn('transform: _Callable[[list[float], list[float]], None]', stub)
         self.assertIn('order: Survey.Order = Survey.Order.Ascending', stub)
 
+    def test_computed_defaults(self):
+        self.h.write_text("""
+struct Scale {
+    enum class Mode { A, B };
+private:
+    template<Mode m> static double scale() { return m == Mode::A ? .25 : .75; }
+public:
+    template<Mode mode = Mode::A, class F>
+    static double apply(F&& f, double x, double factor = scale<mode>()) {
+        double y = f(x);
+        return y * factor;
+    }
+    static double check(double factor = scale<Mode::A>(), double offset = .5) {
+        return factor + offset;
+    }
+    int f(int x=1+2) { return x; }
+};
+inline int next_default() { static int n = 0; return ++n; }
+inline int count(int x = next_default()) { return x; }
+""")
+        self.check("""
+            import inspect, unittest
+            S = cpp.Scale
+            assert S().f() == 3 and S().f(x=5) == 5
+            assert S.apply(abs, -4) == 1
+            assert S.apply(abs, -4, mode=S.Mode.B) == 3
+            assert S.apply(abs, -4, factor=2, mode=S.Mode.B) == 8
+            assert S.check() == .75 and S.check(.5, offset=1) == 1.5
+            with unittest.TestCase().assertRaisesRegex(TypeError, 'pass factor explicitly'):
+                S.check(offset=1)
+            assert inspect.signature(S.check).parameters['factor'].default is ...
+            assert (cpp.count(), cpp.count(5), cpp.count()) == (1, 5, 2)
+        """)
+        self.assertIn('factor: float = ...', self.stub.read_text())
+
     def test_hidden_friends(self):
         self.h.write_text("""
 #include <cmath>
@@ -511,6 +546,9 @@ struct Mark {
             with raises(TypeError): x + cpp.Mark(2)
             assert x.__add__('x') is NotImplemented
             assert cpp.pow(x, 2).amount == 16
+            assert (x ** 2).amount == 16 and pow(x, 0.5).amount == 2
+            with raises(TypeError): 2 ** x
+            with raises(TypeError): pow(x, 2, 3)
             assert x == cpp.Quantity(4) and x != 4
             assert y < x and x >= 4 and 3.5 < x and x < 5 and 4 <= x
             with raises(TypeError): x < cpp.Mark(1)
@@ -1587,10 +1625,13 @@ class Sample { public: double eval(double x) { return affine(x); } };
         self.h.write_text('inline int value(int x=7) { return x+2; }\n')
         self.check('assert cpp.value()==9')
         self.assertEqual(self.stub.stat().st_mtime_ns, before)
+        self.h.write_text('inline int value(int x=1+2) { return x; }\n')
+        self.check('assert cpp.value()==3 and cpp.value(7)==7')
+        before = self.stub.stat().st_mtime_ns
         for decl in ('inline int value(int x=7) { return unknown; }',
                      'inline int value(int x=7) { return x;',
                      'int value(int x) { return x; }',
-                     'inline int value(int x=1+2) { return x; }',
+                     'inline int value(int x=unknown()) { return x; }',
                      'inline int value(int x) = delete;',
                      'consteval int value(int x) { return x; }',
                      'int value(int x); double value(double* x);',
@@ -1621,7 +1662,7 @@ class Sample { public: double eval(double x) { return affine(x); } };
         before = self.stub.read_bytes()
         for decl in ('class A { A(); };', 'struct A { ~A() = delete; };',
                      'struct A { int get(int id) &&; };', 'struct A { int* data(); };',
-                     'struct A { int f(); static int f(int x); };', 'struct A { int f(int x=1+2); };',
+                     'struct A { int f(); static int f(int x); };', 'struct A { int f(int x=unknown()); };',
                      'struct A { int begin(); };', 'struct A { int* public_data; };',
                      'int use(int (*fn)(int&));', 'int use(int (*fn)(int, ...));',
                      '#include <vector>\nint use(int (*fn)(std::vector<double>&));',

@@ -29,11 +29,27 @@ public final class BlockCaret implements EnterHandlerDelegate {
             Ref<Integer> advance, DataContext context, EditorActionHandler original) {
         Document doc = editor.getDocument();
         int at = offset.get();
-        if (at < 1 || at >= doc.getTextLength() || doc.getCharsSequence().charAt(at - 1) != '{'
-                || doc.getCharsSequence().charAt(at) != '}' || editor.getCaretModel().getCaretCount() != 1
-                || editor.getSelectionModel().hasSelection()) return Result.Continue;
-        if (!enabled(file)) return Result.Continue;
+        if (at < 1 || editor.getCaretModel().getCaretCount()!=1 || editor.isColumnMode()
+                || editor.getSelectionModel().hasSelection() || !enabled(file)) return Result.Continue;
         int line = doc.getLineNumber(at);
+        CharSequence text = doc.getCharsSequence();
+        if (at<=65536) {
+            String before=text.subSequence(doc.getLineStartOffset(line),at).toString();
+            String after=text.subSequence(at,doc.getLineEndOffset(line)).toString();
+            if (before.contains("/*") || before.stripLeading().startsWith("*") || after.stripLeading().startsWith("*/")) {
+                var style=file.getProject().getService(Watch.class).style(file.getVirtualFile());
+                boolean closed=after.isBlank() && before.contains("/*") && text.toString().indexOf("*/",at)>=0;
+                var edit=LineIndent.comment(line,
+                    n -> text.subSequence(doc.getLineStartOffset(n),doc.getLineEndOffset(n)).toString(),
+                    before, after, closed, style);
+                if (edit!=null) {
+                    doc.replaceString(at,at+edit.remove(),edit.insert());
+                    editor.getCaretModel().moveToOffset(at+edit.caret());
+                    return Result.Stop;
+                }
+            }
+        }
+        if (at>=text.length() || text.charAt(at-1)!='{' || text.charAt(at)!='}') return Result.Continue;
         // Finish before the next keystroke, after all other Enter handlers.
         // The formatter can also add spaces *before* the opening brace, so
         // an offset calculated before the edit can land on the following line.

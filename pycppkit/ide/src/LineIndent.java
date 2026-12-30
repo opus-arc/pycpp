@@ -44,7 +44,10 @@ final class LineIndent {
             return col;
         }
     }
-    private record Frame(char open, int base, int body, boolean selection) {}
+    private record Frame(char open, int base, int body, boolean selection, boolean control) {}
+    private static final Pattern CONTROL = Pattern.compile(
+        "(?:}\\s*)?(?:else\\s+)?(?:if(?:\\s+constexpr)?|while|for|switch)\\s*\\(");
+    private static final Pattern BODY = Pattern.compile("(?:}\\s*)?(?:else|do|(?:else\\s+)?if\\s+!?\\s*consteval)");
     private static final Pattern ACCESS = Pattern.compile("(public|private|protected)\\s*:");
     private static final Pattern CASE = Pattern.compile("(case\\s+.+|default)\\s*:");
     static boolean label(String code) {
@@ -56,6 +59,7 @@ final class LineIndent {
     // Mask comments, directives and literals without changing character columns.
     static final class Lexer {
         String until;
+        int commentColumn = -1;
         boolean directive;
         boolean inLiteral() { return until!=null && !until.equals("*/"); }
 
@@ -87,6 +91,8 @@ final class LineIndent {
                     break;
                 } else if (line.startsWith("/*",i)) {
                     until="*/";
+                    commentColumn=i;
+                    out.setCharAt(i++,' ');
                     out.setCharAt(i,' ');
                 } else if (line.startsWith("R\"",i)) {
                     var m=RAW.matcher(line).region(i,line.length());
@@ -98,6 +104,35 @@ final class LineIndent {
         }
     }
 
+    record CommentBreak(String insert, int caret, int remove) {}
+
+    // The caret can be in an empty pair, after an opener, or on a later
+    // line. Never consider comment delimiters in literals or line comments.
+    static CommentBreak comment(int line, IntFunction<String> read, String before, String after,
+                                boolean closedLater, Style style) {
+        Lexer lexer = new Lexer();
+        String margin = "";
+        for (int n=0; n<=line; n++) {
+            String row=n==line ? before : read.apply(n);
+            lexer.commentColumn=-1;
+            lexer.code(row);
+            if (lexer.commentColumn>=0) {
+                int col=style.column(row,lexer.commentColumn);
+                margin=style.whitespace(col)+" ";
+            }
+        }
+        if (!"*/".equals(lexer.until)) return null;
+        String rest=after.stripLeading();
+        boolean close=rest.startsWith("*/");
+        boolean opening=lexer.commentColumn>=0;
+        String next="\n"+margin+"* ";
+        int remove=after.length()-rest.length();
+        if (close) return new CommentBreak(next+"\n"+margin,next.length(),remove);
+        if (opening && !closedLater && rest.isEmpty())
+            return new CommentBreak(next+"\n"+margin+"*/",next.length(),remove);
+        return new CommentBreak(next,next.length(),remove);
+    }
+
     // Null means the platform should keep control, e.g. in raw strings or macros.
     static String at(int line, IntFunction<String> read, Style style, String incoming, String platform) {
         return at(line,read,style,incoming,platform,new Lexer());
@@ -106,6 +141,7 @@ final class LineIndent {
     static String at(int line, IntFunction<String> read, Style style, String incoming, String platform, Lexer lex) {
         var stack = new ArrayDeque<Frame>();
         int sibling = -1;
+        int pending = -1;
         String previous="";
         for (int n=0; n<line; n++) {
             String raw = read.apply(n);
@@ -113,6 +149,9 @@ final class LineIndent {
             if (s.isBlank()) continue;
             String code = s.stripLeading();
             int start = s.length()-code.length(), base = style.column(raw,start);
+            var control=CONTROL.matcher(code);
+            int paren=control.lookingAt() ? start+control.end()-1 : -1;
+            pending=BODY.matcher(code).matches() ? base : -1;
             boolean nested = false;
             for (int i=start; i<s.length(); i++) {
                 char c=s.charAt(i);
@@ -124,12 +163,13 @@ final class LineIndent {
                     boolean selection=block && SWITCH.matcher(code).matches();
                     int width=block ? (namespace && !style.indentNamespace ? 0 : style.width) : style.continuation;
                     int body=!block && style.align && next<s.length() ? style.column(raw,next) : base+width;
-                    stack.push(new Frame(c,base,body,selection));
+                    stack.push(new Frame(c,base,body,selection,i==paren));
                     nested=true;
                 } else if ((c=='}'||c==')'||c==']') && !stack.isEmpty()) {
                     Frame f=stack.peek();
                     if ((c=='}' && f.open=='{') || (c==')' && f.open=='(') || (c==']' && f.open=='[')) {
                         base=stack.pop().base;
+                        if (f.control && i==s.length()-1) pending=base;
                         nested=false;
                     }
                 }
@@ -139,6 +179,8 @@ final class LineIndent {
         }
         if (lex.until!=null || lex.directive || incoming.equals("#")) return null;
         Frame f=stack.peek();
+        if (pending>=0 && !incoming.equals("}"))
+            return style.whitespace(pending+(incoming.startsWith("{") ? 0 : style.width));
         if (f==null) return null;
         if (incoming.equals("}") && f.open=='{' || incoming.equals(")") && f.open=='('
                 || incoming.equals("]") && f.open=='[') return style.whitespace(f.base);

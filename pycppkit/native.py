@@ -733,6 +733,9 @@ def signature(name, m, receiver):
 def invocation(m, items, owner, constructor):
     params, prefix = [], []
     borrowed = any(isinstance(kind, Lookup) for _, kind, _ in m.args)
+    deferred = [i for i, d in enumerate(m.defaults) if d and d[0] is None]
+    if deferred and borrowed:
+        reject(m.source, 'computed defaults cannot be combined with borrowed handles')
     for i, ((_, kind, _), d, item) in enumerate(zip(m.args, m.defaults, items)):
         if isinstance(kind, Lookup):
             params.append(f'{kind.cpp}::resolve(self, {item})')
@@ -746,16 +749,35 @@ def invocation(m, items, owner, constructor):
             params.append(f'input{i}.get()')
             continue
         value = argument(kind, item, i)
-        if d:
+        if d and d[0] is not None:
             value = f'({item} ? {value} : static_cast<{kind}>({d[0]}))'
         if borrowed and kind not in CALLBACKS and kind not in CALLBACK_SETS:
             prefix.append(f'auto v{i} = {value};')
             value = f'std::move(v{i})'
         params.append(value)
+    def emit_call(target, count):
+        # Only C++ can evaluate a private or template-dependent default.
+        # Omit the suffix inside the selected specialization, once per call.
+        def invoke(end):
+            args = params[:end]
+            if constructor:
+                if m.aggregate:
+                    args = [f'::{owner}{{{", ".join(args)}}}']
+                return 'return B::make(type' + ''.join(', '+v for v in args) + ');'
+            return call_result(m, f'{target}({", ".join(args)})')
+
+        for index in deferred:
+            prefix.append(f'if (!{items[index]}) {{')
+            later = ' || '.join(items[index+1:count])
+            if later:
+                arg = m.args[index][0]
+                prefix.append(f'if ({later}) detail::type_error("{m.name}() pass {arg} explicitly before later arguments");')
+            prefix.extend((invoke(index), '}'))
+        prefix.append(invoke(count))
+
     if constructor:
-        if m.aggregate:
-            params = [f'::{owner}{{{", ".join(params)}}}']
-        return 'return B::make(type' + ''.join(', '+v for v in params) + ');'
+        emit_call(None, len(params))
+        return ' '.join(prefix)
     if isinstance(m.result, Lookup) and m.name == m.result.name:
         return f'return {m.result.cpp}::make(self, {items[0]});'
     target = '::' if not owner else f'::{owner}::' if m.static else 'B::get(self).'
@@ -770,8 +792,7 @@ def invocation(m, items, owner, constructor):
         def specialize(selected):
             index = len(selected)
             if index == len(selectors):
-                expr = f'{target}{m.source.spelling}<{", ".join(selected)}>({", ".join(params[:count])})'
-                prefix.append(call_result(m, expr))
+                emit_call(f'{target}{m.source.spelling}<{", ".join(selected)}>', count)
                 return
             prefix.append(f'switch ({params[count + index]}) {{')
             for value in selectors[index]:
@@ -782,8 +803,8 @@ def invocation(m, items, owner, constructor):
 
         specialize([])
         return ' '.join(prefix)
-    expr = f'{target}{m.source.spelling}({", ".join(params)})'
-    return ' '.join([*prefix, call_result(m, expr)])
+    emit_call(f'{target}{m.source.spelling}', len(params))
+    return ' '.join(prefix)
 
 
 def call_result(m, expr):
@@ -1404,6 +1425,18 @@ static PyObject* create(PyTypeObject* type, PyObject* tuple, PyObject* kw) {{
         Py_RETURN_NOTIMPLEMENTED;
     }} catch (...) {{ return detail::translate(); }}
 }}""")
+    if any(fn.spelling == 'pow' and shape(fn.result_type) == name
+           and [shape(p.type) for p in fn.get_arguments()] == [name, 'double']
+           for fn in friends.values()):
+        slots['Py_nb_power'] = 'power'
+        stub.append(f'    def __pow__(self, exponent: float, /) -> {qualified!r}: ...')
+        code.append("""static PyObject* power(PyObject* base, PyObject* exponent, PyObject* modulus) {
+    if ((modulus && modulus != Py_None) || !(PyFloat_Check(exponent) || PyLong_Check(exponent)))
+        Py_RETURN_NOTIMPLEMENTED;
+    try {
+        return B::make(Py_TYPE(base), pow(B::get(base), detail::from<double>(exponent)));
+    } catch (...) { return detail::translate(); }
+}""")
     comparisons = (BINARY - ARITHMETIC.keys()).intersection(methods)
     if comparisons:
         slots['Py_tp_richcompare'] = 'compare'
@@ -1509,6 +1542,8 @@ def literal(p):
                     return spelling, repr(value)
         except ValueError:
             pass
+    if p.kind == K.PARM_DECL:
+        return None, '...'
     reject(p, 'use a simple literal default')
 
 

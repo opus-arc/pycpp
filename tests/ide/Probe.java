@@ -166,6 +166,29 @@ public final class Probe implements ApplicationStarter {
     }
     void pasteCases() throws Exception {
         openWithClangd("demo/src/select.cpp");
+        edt(()->{
+            fixture("void f() {\n    if constexpr (mode == Mode::First)|\n}");
+            action("EditorEnter");
+            check(lineText(2).equals("        "),"constexpr indent ["+lineText(2)+"]");
+            type("return;");
+            action("EditorEnter");
+            check(lineText(2).equals("        return;") && lineText(3).equals("    "),"unbraced return");
+            fixture("void f() {\n    /**|\n}");
+            action("EditorEnter");
+            type("中文");
+            action("EditorEnter");
+            type("next");
+            state("COMMENT");
+            check(lineText(2).equals("     * 中文") && lineText(3).equals("     * next")
+                && lineText(4).equals("     */"),"doc block");
+            fixture("    /*|*/");
+            action("EditorEnter");
+            check(editor.getDocument().getText().equals("    /*\n     * \n     */"),"paired block");
+            fixture("    /* note|\n     */");
+            action("EditorEnter");
+            check(editor.getDocument().getText().equals("    /* note\n     * \n     */"),"existing closer");
+            log("ENTER_CASES unbraced control and block comments passed");
+        });
         var options=CodeInsightSettings.getInstance();
         int mode=options.REFORMAT_ON_PASTE;
         boolean indent=options.INDENT_TO_CARET_ON_PASTE;
