@@ -112,17 +112,24 @@ class Callback<R (*)(Args...), Index> {
             throw std::runtime_error("callback requires the active calling thread and the GIL");
         // Keep a snapshot for Python even if it retains the list after return.
         if constexpr ((writable<Args> || ...)) {
-            static_assert(std::is_void_v<R>);
             Owned items[] = {Owned(snapshot(std::forward<Args>(args)))...};
             PyObject* values[sizeof...(Args)];
             for (size_t i = 0; i < sizeof...(Args); ++i) values[i] = items[i].p;
             Owned result(PyObject_Vectorcall(active->callable, values, sizeof...(Args), nullptr));
-            if (result.p != Py_None) type_error("update the output list in place and return None");
             // Only the last argument can be a writable vector. Convert it
             // completely before replacing the native value.
             auto& out = std::get<sizeof...(Args)-1>(std::tie(args...));
-            update(out, values[sizeof...(Args)-1]);
+            auto* list = values[sizeof...(Args)-1];
+            if constexpr (std::is_void_v<R>) {
+                if (result.p != Py_None) type_error("update the output list in place and return None");
+                update(out, list);
+            } else {
+                auto value = from<R>(result.p);
+                update(out, list);
+                return value;
+            }
         } else {
+            [[maybe_unused]] CallbackLifetime<R> lifetime;
             Owned result(invoke(active->callable, Owned(active->input(std::forward<Args>(args)))...));
             if constexpr (!std::is_void_v<R>) return from<R>(result.p);
         }

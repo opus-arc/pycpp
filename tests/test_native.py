@@ -153,6 +153,122 @@ inline int pick(int x) { return -x; }
         self.assertIn('mode: Transform.Mode = Transform.Mode.Square', stub)
         self.assertIn('f: _Callable[[int, float], None]', stub)
 
+    def test_selector_overloads_and_scoped_values(self):
+        (self.pkg/'internal.hpp').write_text("""
+#pragma once
+#include <vector>
+#include <utility>
+namespace engine {
+class Reading {
+    const double* scale;
+    double number;
+public:
+    Reading(const double& s, double v) : scale(&s), number(v) {}
+    double value() const { return *scale * number; }
+    friend Reading operator+(Reading a, Reading b) { return {*a.scale, a.number+b.number}; }
+    friend Reading operator+(Reading a, double b) { return {*a.scale, a.number+b}; }
+    friend Reading operator+(double a, Reading b) { return b+a; }
+    friend Reading offset(Reading a, double b) { return a+b; }
+};
+struct Worker {
+    template<class F> static double measure(F&& f, double x) {
+        double scale = 3;
+        std::vector<Reading> values{{scale,x}};
+        const Reading result = f(std::as_const(values));
+        return result.value();
+    }
+};
+}
+""")
+        self.h.write_text("""
+#include "internal.hpp"
+class Gauge {
+public:
+    enum class Units { Raw, Scaled };
+    enum class Side { Left, Right };
+    template<Side side> static int sign(int n = 2) { return side == Side::Left ? -n : n; }
+    template<Side side, class F> static double read(F&& f, double x=1) {
+        return read<Units::Raw,side>(f,x);
+    }
+    template<Units units=Units::Raw, Side side=Side::Right, class F>
+    static double read(F&& f, double x=1) {
+        auto call = [&](const auto& data){ return f(data); };
+        double v;
+        if constexpr (units == Units::Scaled) v = engine::Worker::measure(call, x);
+        else {
+            const std::vector<double> data{x};
+            v = f(data);
+        }
+        return side == Side::Left ? -v : v;
+    }
+};
+""")
+        self.check("""
+            import unittest, inspect
+            raises = unittest.TestCase().assertRaises
+            G = cpp.Gauge
+            L, S = G.Side.Left, G.Units.Scaled
+            assert G.sign(side=L) == -2 and G.sign(3,L) == -3
+            assert 'side' in inspect.signature(G.sign).parameters
+            with raises(TypeError): G.sign()
+            with raises(TypeError): G.sign(3)
+            with raises(TypeError): G.sign(side=S)
+            def first(xs): return xs[0]
+            assert G.read(first) == 1 and G.read(first, side=L) == -1
+            assert G.read(first, 2, L) == -2
+            assert G.read(first, 2, S) == 6 and G.read(first, 2, S, L) == -6
+            assert G.read(first, units=S, side=L) == -3
+            with raises(TypeError): G.read(first, 2, 0)
+            saved = []
+            def hold(row):
+                x = row[0]
+                saved.append(x)
+                with raises(TypeError): type(x)()
+                assert x.value() == 3
+                with raises(ReferenceError): G.read(lambda xs: x, units=S)
+                return cpp.offset(1+x, 2)
+            assert G.read(hold, units=S) == 12
+            with raises(ReferenceError): saved[0].value()
+            with raises(ReferenceError): saved[0] + 2
+            with raises(ReferenceError): G.read(lambda xs: saved[0], units=S)
+            with raises(TypeError): G.read(lambda xs: 1., units=S)
+            def fail(row):
+                saved.append(row[0])
+                raise ValueError('failed')
+            with raises(ValueError): G.read(fail, units=S)
+            with raises(ReferenceError): cpp.offset(saved[-1], 2)
+            assert G.read(first, units=S) == 3
+        """)
+        self.assertIn('*, side: Gauge.Side', self.stub.read_text())
+
+    def test_optional_output_callback(self):
+        self.h.write_text("""
+#include <optional>
+#include <type_traits>
+#include <vector>
+using Row = std::vector<double>;
+struct Mixer {
+    template<class F> static double run(F&& fill, const Row& x) {
+        Row out(1);
+        using R = decltype(fill(x, out));
+        std::optional<double> extra;
+        if constexpr (std::is_same_v<R, std::optional<double>>) extra = fill(x, out);
+        else fill(x, out);
+        return out.at(0) + extra.value_or(0.);
+    }
+};
+""")
+        self.check("""
+            import unittest
+            def fill(x,out):
+                out[0] = x[0]*2
+                return x[1] if len(x) > 1 else None
+            assert cpp.Mixer.run(fill,[3]) == 6
+            assert cpp.Mixer.run(fill,[3,4]) == 10
+            with unittest.TestCase().assertRaises(TypeError):
+                cpp.Mixer.run(lambda x,out:'bad',[1])
+        """)
+
     def test_polymorphic_callback(self):
         (self.pkg/'helper.hpp').write_text("""
 struct Helper {

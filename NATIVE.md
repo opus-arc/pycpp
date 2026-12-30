@@ -47,11 +47,17 @@ C++ vector after a successful call. Rebinding the Python variable `out`
 leaves the original list unchanged. Variadic and `noexcept` callbacks are excluded.
 
 Public nested scoped enums keep their class name in Python. A static method
-template can take defaulted scoped enum parameters followed by deduced
+template can take required or defaulted scoped enum parameters followed by deduced
 callable types, for example `template<Mode mode = Mode::Raw, class F, class G>`
 with `F&& score` and `G&& fill`. Either group may be omitted. Selectors appear
 after ordinary arguments in Python. PyCpp compiles one specialization per
 distinct combination and selects it once per call.
+
+Pass a required selector by keyword if the ordinary arguments have defaults.
+For example, `template<Side side, class F>` can be used alongside an overload
+with two defaulted selectors. An explicit `side=` selects the matching
+required overload when both signatures fit. Omitting it selects the defaulted
+overload. Enum types also disambiguate positional arguments.
 
 Use a consistent result type for each argument signature. Supply a function pointer alias
 or use a typed initialization, assignment or direct return to establish the
@@ -60,6 +66,10 @@ numeric result. A standalone `fill(input, output);` on a const numeric vector
 and a writable numeric vector infers an output callback. PyCpp follows forwarding
 to an unambiguous method template across classes and recognizes a callback
 returned from a local lambda whose result is assigned to a typed variable.
+Generic lambdas that pass their arguments through unchanged can forward the
+concrete signatures of multiple uses. If an output callback is used both
+as a statement and to assign a `std::optional<double>`, update its final
+list in place and return either a number or `None`.
 
 A single forwarded callable can take both `const std::vector<double>&`
 and `const std::vector<Sample>&`. In Python, use one function that works
@@ -68,6 +78,14 @@ The generated typing protocol lists each input and result separately.
 For `score(xs).reading`, PyCpp can infer a record result when exactly one
 exported record among the inputs or vector elements declares that field.
 Return the record itself from Python to preserve its other fields.
+
+A callback taking a vector of a non-exported, namespaced handle class and
+returning that same class can use a callback-local Python view. The class
+must be trivially copyable. The view supports matching arithmetic operators,
+numeric accessors and supported inline friends. It cannot be constructed in
+Python. Use handles only in the callback that received them. To retain a
+measurement, copy out its numeric value while the callback is active.
+Access to expired handles raises `ReferenceError`.
 
 During an import, changed type hints are published after the new extension
 loads. An explicit `pycpp sync` still previews declarations without compiling.

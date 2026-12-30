@@ -67,7 +67,7 @@ def value_type(t, c, *, key=False, nested=False):
     if name in VALUES and t.kind in (TypeKind.RECORD, TypeKind.ENUM):
         if key and not VALUES[name][1]:
             reject(c, f'{name} is not an immutable Python key. Use a tuple of its fields')
-        return name, name.replace('::', '.')
+        return name, python_name(name)
     tag = name.partition('<')[0]
     family = tag.removeprefix('std::') if tag.startswith('std::') else ''
     if key and family in MUTABLE:
@@ -237,6 +237,8 @@ def callback_calls(p, seen, method=None):
     method = method or p.semantic_parent
     for call, parent, local in call_sites(method):
         if call.referenced == p:
+            if parent.kind in (K.TYPE_ALIAS_DECL, K.TYPEDEF_DECL):
+                continue  # unevaluated decltype
             result = None
             if parent.kind == K.VAR_DECL:
                 result = parent.type
@@ -249,21 +251,47 @@ def callback_calls(p, seen, method=None):
             elif parent.kind == K.RETURN_STMT and local is None:
                 result = method.result_type
             elif parent.kind == K.RETURN_STMT and local.kind == K.VAR_DECL:
+                # A generic lambda returning f(x) forwards both the argument
+                # and the result type from each concrete use of the lambda.
+                params = [a for a in local.walk_preorder() if a.kind == K.PARM_DECL]
+                args = list(call.get_arguments())
+                if (params and any('type-parameter-' in shape(a.type) for a in args)
+                        and [a.referenced for a in args] == params):
+                    yield from callback_calls(local, seen, method)
+                    continue
                 # Only the result flows through the lambda. Its own arguments
                 # need not be the arguments passed on to the callback.
                 for _, known, _ in callback_calls(local, seen, method):
                     if known:
                         yield call, known, False
-            yield call, result, parent.kind == K.COMPOUND_STMT
+            standalone = parent.kind == K.COMPOUND_STMT or (
+                parent.kind == K.IF_STMT and list(parent.get_children())[-1] == call)
+            yield call, result, standalone
             continue
         # Clang represents a dependent call like apply<mode>(f, x) by an
         # overload set. Resolve the declaration, never a spelling alone.
         ref = call_target(call)
-        if not ref or ref.kind != K.OVERLOADED_DECL_REF or conf.lib.clang_getNumOverloadedDecls(ref) != 1:
+        if not ref or ref.kind != K.OVERLOADED_DECL_REF:
             continue
         # The raw libclang accessor omits the cursor's translation unit.
         # Follow the actual declaration even when it belongs to another class.
-        target = Cursor.from_result(conf.lib.clang_getOverloadedDecl(ref, 0), ref)
+        count = conf.lib.clang_getNumOverloadedDecls(ref)
+        if count == 1:
+            target = Cursor.from_result(conf.lib.clang_getOverloadedDecl(ref, 0), ref)
+        else:
+            # Resolve a forwarding overload by its explicit enum arguments.
+            keys = [a.type.get_canonical() for a in next(call.get_children()).get_children()
+                    if a.kind == K.DECL_REF_EXPR and a.type.get_canonical().kind == TypeKind.ENUM]
+            if not keys or ref.location.is_in_system_header:
+                continue
+            targets = [Cursor.from_result(conf.lib.clang_getOverloadedDecl(ref, i), ref)
+                       for i in range(count)]
+            candidates = [t for t in targets if t and t.kind == K.FUNCTION_TEMPLATE and
+                          [a.type.get_canonical() for a in t.get_children()
+                           if a.kind == K.TEMPLATE_NON_TYPE_PARAMETER] == keys]
+            if len(candidates) != 1:
+                continue
+            target = candidates[0]
         if not target or target.kind != K.FUNCTION_TEMPLATE or target.location.is_in_system_header:
             continue
         params = (q for q in target.get_children() if q.kind == K.PARM_DECL)
@@ -288,7 +316,7 @@ def shape(t):
 def forwarded_callback(p):
     """Collect independent instantiations of a single generic callable."""
     groups = {}
-    for site in callback_calls(p, set()):
+    for site in CALL_SITES[p] if p in CALL_SITES else callback_calls(p, set()):
         args = tuple(shape(a.type) for a in site[0].get_arguments())
         groups.setdefault(args, []).append(site)
     if not groups:
@@ -323,7 +351,9 @@ def infer_callback(p, args, sites):
         return callback_type(next(iter(aliases.values())), p)
     # A standalone fn(const vector&, vector&) is an output callback. Do not
     # infer mutability from a non-const argument to a value-producing call.
-    if not aliases and len(args)==2 and all(standalone for _, _, standalone in sites):
+    optional = (len(results) == 1 and next(iter(results)).startswith('std::optional<')
+                and any(standalone for _, _, standalone in sites))
+    if not aliases and len(args)==2 and (optional or all(standalone for _, _, standalone in sites)):
         for call in calls:
             src, dst = call.get_arguments()
             if (not numeric_vector(src.type) or not src.type.is_const_qualified()
@@ -331,7 +361,8 @@ def infer_callback(p, args, sites):
                     or dst.type.is_volatile_qualified() or dst.kind != K.DECL_REF_EXPR):
                 break
         else:
-            return callback_signature(p, None, [(src.type, True), (dst.type, True)], write_last=True)
+            result = next(iter(results.values())) if optional else None
+            return callback_signature(p, result, [(src.type, True), (dst.type, True)], write_last=True)
     # No implicit guess from a method's name or a template parameter's spelling.
     if aliases or len(results) != 1 or next(iter(results)) not in FLOATS | INTEGERS | {'bool'} | VALUES.keys():
         reject(p, 'cannot infer callback result. Declare a matching function pointer alias in the class')
@@ -522,6 +553,14 @@ def result_lookup(m, lookups, members):
 # The generator runs once per translation unit. Discover value names from that
 # unit. Never use module attributes for native layout checks at call time.
 VALUES = {}
+SCOPED = {}
+CALL_SITES = {}
+
+
+def python_name(name):
+    return f'_CallbackValue{VALUES[name][0]}' if name in SCOPED else name.replace('::', '.')
+
+
 VARIANTS = {}
 CALLBACKS = {}
 CALLBACK_HINTS = {}
@@ -531,6 +570,8 @@ NATIVE_TARGETS = []
 
 def discover_values(declarations, refs):
     VALUES.clear()
+    SCOPED.clear()
+    CALL_SITES.clear()
     VARIANTS.clear()
     CALLBACKS.clear()
     CALLBACK_HINTS.clear()
@@ -557,12 +598,41 @@ def discover_values(declarations, refs):
     for c in declarations:
         if c.kind in (K.CLASS_DECL, K.STRUCT_DECL, K.ENUM_DECL):
             register(c)
+    # A non-exported handle used as both vector element and callback result
+    # borrows storage from the caller. Never expose its constructor or owner.
+    for c in declarations:
+        if c.kind not in (K.CLASS_DECL, K.STRUCT_DECL):
+            continue
+        for m in c.get_children():
+            if m.kind != K.FUNCTION_TEMPLATE or m.access_specifier != Access.PUBLIC:
+                continue
+            for p in m.get_children():
+                if p.kind != K.PARM_DECL or p.type.kind != TypeKind.RVALUEREFERENCE:
+                    continue
+                CALL_SITES[p] = list(callback_calls(p, set()))
+                for call, result, _ in CALL_SITES[p]:
+                    if not result or result.get_canonical().kind != TypeKind.RECORD:
+                        continue
+                    name = shape(result)
+                    args = list(call.get_arguments())
+                    if name in VALUES or len(args) != 1 or shape(args[0].type) != f'std::vector<{name}>':
+                        continue
+                    decl = result.get_canonical().get_declaration().get_definition()
+                    if (not decl or decl.kind != K.CLASS_DECL or decl.location.is_in_system_header
+                            or decl.semantic_parent.kind != K.NAMESPACE):
+                        continue
+                    SCOPED[name] = decl
+                    VALUES[name] = (len(refs), False)
+                    refs.append(name)
 
 
 def value_support():
     code = ['namespace pycpp_detail {']
     for name, (slot, enum) in VALUES.items():
         base = 'EnumValue' if enum else 'RecordValue'
+        if name in SCOPED:
+            code.append(f'template<> struct CallbackLifetime<::{name}> : HandleScope<::{name}> {{}};')
+            base = 'HandleValue'
         code.append(f'template<> struct Container<::{name}> : {base}<::{name}, {slot}> {{}};')
     return '\n'.join(code) + '\n}\n'
 
@@ -624,6 +694,8 @@ def matches_hint(hint, item):
              '_Buffer':'detail::span_input', 'complex':'PyComplex_Check',
              '_Callable':'PyCallable_Check'}.get(base)
     value = base.replace('.', '::')
+    if base.startswith('_CallbackValue'):
+        value = next((n for n in SCOPED if python_name(n) == base), value)
     if value in VALUES:
         return f'(reinterpret_cast<PyObject*>(Py_TYPE({item})) == detail::ValueScope::type({VALUES[value][0]}))'
     if check:
@@ -653,6 +725,8 @@ def signature(name, m, receiver):
     tokens = list(receiver)
     # An enum default has separate C++, stub and literal-only text spellings.
     tokens.extend(arg + ('=' + d[-1] if d else '') for (arg, _, _), d in zip(m.args, m.defaults))
+    if m.trailing_required:
+        tokens.insert(len(receiver) + m.trailing_required[0], '*')
     return json.dumps(name + '(' + ', '.join(tokens) + ')\n--\n\n')
 
 
@@ -743,7 +817,8 @@ def dispatch(group, owner=None, constructor=False, call_slot=False):
     if len(group) == 1:
         count = len(first.args)
         keys = ', '.join(json.dumps(a[0]) for a in first.args) or 'nullptr'
-        required = sum(d is None for d in first.defaults)
+        required = first.required
+        missing = ''.join(f' || !values[{i}]' for i in first.trailing_required)
         call = invocation(first, [f'ordered[{i}]' for i in range(count)], owner, constructor)
         if not count:
             if constructor or call_slot:
@@ -754,7 +829,7 @@ def dispatch(group, owner=None, constructor=False, call_slot=False):
         PyObject* const* ordered = args;
         if (__builtin_expect(kw || n != {count}, 0)) {{
             static constexpr const char* keys[] = {{{keys}}};
-            if (!detail::bind(args, n, kw, {kw_dict}, keys, {count}, {required}, values))
+            if (!detail::bind(args, n, kw, {kw_dict}, keys, {count}, {required}, values){missing})
                 detail::type_error("{label}() missing, duplicate or unexpected arguments");
             ordered = values;
         }}
@@ -769,20 +844,29 @@ def dispatch(group, owner=None, constructor=False, call_slot=False):
             items = [f'args[{i}]' for i in range(len(m.args))]
             start.append(f'case {len(items)}: {{ {invocation(m,items,owner,constructor)} }}')
         start.append('}')
-    start.append('int chosen = -1;')
+    start.append('int chosen = -1, best = -1;')
     cases = []
+    # Shared parameters cannot distinguish candidates. Let the selected
+    # converter accept the full input domain (e.g. int for double, buffers).
+    shared = {j for j, args in enumerate(zip(*(m.args for m in group)))
+              if len({(n, hint) for n, _, hint in args}) == 1}
     for i, m in enumerate(group):
         count = len(m.args)
-        required = sum(d is None for d in m.defaults)
+        required = m.required
+        extra = ''.join(f' && a{i}[{j}]' for j in m.trailing_required)
+        rank = sum(d is None for d in m.defaults[-len(m.template.choices):]) if m.template and m.template.choices else 0
         items = [f'a{i}[{j}]' for j in range(count)]
         keys = ', '.join(json.dumps(a[0]) for a in m.args) or 'nullptr'
-        guard = ' && '.join(f'(!{item} || {matches_hint(hint,item)})'
-                           for item, (_, _, hint) in zip(items, m.args)) or 'true'
+        guard = ' && '.join(f'(!{items[j]} || {matches_hint(hint,items[j])})'
+                           for j, (_, _, hint) in enumerate(m.args) if j not in shared) or 'true'
         start.append(f'''PyObject* a{i}[{max(1,count)}];
         static constexpr const char* keys{i}[] = {{{keys}}};
-        if (detail::bind(args,n,kw,{kw_dict},keys{i},{count},{required},a{i})) {{
+        if (detail::bind(args,n,kw,{kw_dict},keys{i},{count},{required},a{i}){extra}) {{
             ++matches; only = {i};
-            if ({guard}) chosen = chosen == -1 ? {i} : -2;
+            if ({guard}) {{
+                if ({rank} > best) {{ best = {rank}; chosen = {i}; }}
+                else if ({rank} == best) chosen = -2;
+            }}
         }}''')
         cases.append(f'case {i}: {{ {invocation(m,items,owner,constructor)} }}')
     start.insert(0, 'int matches = 0, only = -1;')
@@ -867,6 +951,14 @@ class Method:
             return [None]*len(self.args)
         return [literal(p) for p in self.source.get_arguments()]
 
+    @property
+    def required(self):
+        return next((i for i, d in enumerate(self.defaults) if d is not None), len(self.defaults))
+
+    @property
+    def trailing_required(self):
+        return [i for i, d in enumerate(self.defaults) if i >= self.required and d is None]
+
     def handle_call(self):
         return (self.source.kind==K.CXX_METHOD and not self.static and len(self.args)==1
                 and self.args[0][1]=='pycpp::Int' and not any(self.defaults))
@@ -875,6 +967,8 @@ class Method:
         receiver = [] if free or self.static else ['self']
         params = [n+': '+hint + (' = '+default[1] if default else '')
                   for (n, _, hint), default in zip(self.args, self.defaults)]
+        if self.trailing_required:
+            params.insert(self.trailing_required[0], '*')
         special = self.handle_call() or ((name or self.name).startswith('__') and (name or self.name) not in ('__init__','__call__'))
         args = (receiver + params + ['/'] if special else receiver + (['/'] if receiver else []) + params)
         return ('' if free else '    ') + f'def {name or self.name}({", ".join(args)}) -> {self.hint}: ...'
@@ -884,7 +978,7 @@ class Method:
 
 
 def template_parameters(m):
-    """Expose defaulted enum selectors and deduce forwarded callables."""
+    """Expose scoped enum selectors and deduce forwarded callables."""
     children = list(m.get_children())
     params = [p for p in children if p.kind == K.PARM_DECL]
     options = [p for p in children if p.kind in (K.TEMPLATE_TYPE_PARAMETER,
@@ -902,8 +996,8 @@ def template_parameters(m):
             callbacks.add(matches[0])
             continue
         if (callbacks or option.kind != K.TEMPLATE_NON_TYPE_PARAMETER or t.kind != TypeKind.ENUM
-                or t.spelling not in VALUES or not literal(option)):
-            reject(m, 'expected defaulted scoped enum selectors before callable types')
+                or t.spelling not in VALUES):
+            reject(m, 'expected scoped enum selectors before callable types')
         decl = t.get_declaration().get_definition()
         keys = {e.enum_value: identifier(e) for e in decl.get_children() if e.kind == K.ENUM_CONSTANT_DECL}
         if not keys:
@@ -930,7 +1024,7 @@ def friend_method(node, name, friends):
     if (not all(operands) or not (op in BINARY and len(params)==2 or op in UNARY)
             or fn.result_type.get_canonical().spelling != (name if op in ARITHMETIC or op in UNARY else 'bool')):
         reject(fn, 'friend operator requires matching class operands and result')
-    hint = repr(name.replace('::', '.'))
+    hint = repr(python_name(name))
     args = [] if op in UNARY else [('other', name, 'object' if op=='__eq__' else hint)]
     if op in ARITHMETIC or op in UNARY:
         return Method(fn, op, args, name, hint)
@@ -943,11 +1037,36 @@ def describe(c, offset, members, friends):
     if not c.is_definition():
         reject(c, 'expected a complete class')
     methods, ctors, fields = {}, [], []
-    lookups = lookup_types(c, offset)
+    scoped = name in SCOPED
+    lookups = {} if scoped else lookup_types(c, offset)
+    mixed = {}
     iterators = {}
     declared_ctor = False
     aggregate = c.kind == K.STRUCT_DECL
     for m in c.get_children():
+        if scoped:
+            if m.access_specifier != Access.PUBLIC:
+                continue
+            if m.kind == K.FRIEND_DECL:
+                fn = next((f for f in m.get_children() if f.kind == K.FUNCTION_DECL), None)
+                if not fn:
+                    continue
+                op = OPERATORS.get(fn.spelling)
+                kinds = [shape(p.type) for p in fn.get_arguments()]
+                if op in BINARY and len(kinds) == 2 and 'double' in kinds:
+                    if name in kinds:
+                        mixed.setdefault(op, set()).add(kinds.index('double'))
+                    continue
+                if not op and (fn.result_type.get_canonical().spelling != name
+                               or not all(t in (name, 'double') for t in kinds)):
+                    continue
+            elif m.kind == K.CXX_METHOD and OPERATORS.get(m.spelling) in INPLACE:
+                if [shape(a.type) for a in m.get_arguments()] == ['double']:
+                    mixed[OPERATORS[m.spelling]] = {1}
+                    continue
+            elif not (m.kind == K.CXX_METHOD and m.is_const_method() and not list(m.get_arguments())
+                      and m.result_type.get_canonical().spelling in FLOATS | INTEGERS | {'bool'}):
+                continue
         if m.kind == K.CXX_BASE_SPECIFIER:
             reject(m, 'inheritance is unsupported')
         if m.kind == K.CONSTRUCTOR:
@@ -998,7 +1117,7 @@ def describe(c, offset, members, friends):
                     or m.result_type.get_canonical().spelling != name+' &'):
                 reject(m, 'expected a single compound assignment taking its class and returning it by reference')
             # Only the existing Python owner escapes the in-place slot.
-            hint = repr(name.replace('::', '.'))
+            hint = repr(python_name(name))
             methods[n] = [Method(m, n, [('other', name, hint)], name, hint)]
             continue
         args = []
@@ -1044,12 +1163,13 @@ def describe(c, offset, members, friends):
     if iterators and (len(iterators) != 2 or
                       iterators['begin'].result_type != iterators['end'].result_type):
         reject(c, 'begin and end must return the same iterator type')
-    if not ctors:
+    if not ctors and not scoped:
         ctors.append(Method(c, '__init__', [], 'void', 'None'))
         args = [(n,t,h) for m,n,t,h in fields if m.kind==K.FIELD_DECL]
         if aggregate and args:
             ctors.append(Method(c, '__init__', args, 'void', 'None', aggregate=True))
-    return name, ctors, methods, iterators, lookups, fields
+    mixed_ops = {op for op, sides in mixed.items() if op in INPLACE or sides == {0, 1}}
+    return name, ctors, methods, iterators, lookups, fields, mixed_ops
 
 
 def properties(name, fields, methods, ns, code, stub, slots, table, installs):
@@ -1097,9 +1217,9 @@ def properties(name, fields, methods, ns, code, stub, slots, table, installs):
 
 
 def render(c, names, refs, members, friends):
-    name, ctors, groups, iterators, lookups, fields = describe(c, len(refs), members, friends)
+    name, ctors, groups, iterators, lookups, fields, mixed_ops = describe(c, len(refs), members, friends)
     ns = binding_namespace(name)
-    qualified = name.replace('::', '.')
+    qualified = python_name(name)
     parent, _, short = qualified.rpartition('.')
     stub, installs = [], []
     for ref in lookups.values():
@@ -1124,12 +1244,17 @@ def render(c, names, refs, members, friends):
         if len(ctors)>1:
             stub.append('    @_overload')
         stub.append(method.stub())
+    scoped = name in SCOPED
+    construct = ('detail::type_error("callback values cannot be constructed");'
+                 if scoped else dispatch(ctors, name, True))
+    if scoped:
+        stub.append('    ...')
     code = [*nested_code, f"""namespace {ns} {{
 namespace detail = ::pycpp_detail;
-using B = detail::Box<::{name}>;
+using B = detail::{'HandleBox' if scoped else 'Box'}<::{name}>;
 static PyObject* construct(PyTypeObject* type, PyObject* const* args, Py_ssize_t n, PyObject* kw, bool kw_dict) {{
     try {{
-        {dispatch(ctors, name, True)}
+        {construct}
     }} catch (...) {{ return detail::translate(); }}
 }}
 static PyObject* create(PyTypeObject* type, PyObject* tuple, PyObject* kw) {{
@@ -1148,11 +1273,18 @@ static PyObject* create(PyTypeObject* type, PyObject* tuple, PyObject* kw) {{
     scalars = [ctor.args[0][1] for ctor in ctors if ctor.source.kind==K.CONSTRUCTOR
                and ctor.args and ctor.source.is_converting_constructor()
                and ctor.args[0][1] in FLOATS | INTEGERS and all(ctor.defaults[1:])]
-    scalar = scalars[0] if len(scalars)==1 else None
+    scalar = 'double' if scoped else scalars[0] if len(scalars)==1 else None
+    def accepts_number(op):
+        return op in mixed_ops if scoped else scalar and (op in INPLACE or hidden_friend(methods[op].source))
+
+    def number(item):
+        expr = f'detail::from<{scalar}>({item})'
+        return expr if scoped else f'::{name}({expr})'
+
     check = '(PyFloat_Check({0}) || PyLong_Check({0}))' if scalar in FLOATS else 'PyLong_Check({0})'
     for n, group in groups.items():
         method = group[0]
-        if scalar and (n in INPLACE or (n in BINARY and n != '__eq__' and hidden_friend(method.source))):
+        if (n in INPLACE or n in BINARY and n != '__eq__') and accepts_number(n):
             other = SCALARS[scalar]
             method.args = [('other',name,repr(qualified+' | '+other))]
             if n in ARITHMETIC:
@@ -1167,7 +1299,7 @@ static PyObject* create(PyTypeObject* type, PyObject* tuple, PyObject* kw) {{
             slot, symbol = INPLACE[n]
             slots['Py_nb_'+slot] = slot
             mixed = f"""
-        else if ({check.format('b')}) value {symbol} ::{name}(detail::from<{scalar}>(b));""" if scalar else ''
+        else if ({check.format('b')}) value {symbol} {number('b')};""" if accepts_number(n) else ''
             code.append(f"""static PyObject* {slot}(PyObject* a, PyObject* b) {{
     try {{
         auto& value = B::get(a);
@@ -1262,10 +1394,10 @@ static PyObject* create(PyTypeObject* type, PyObject* tuple, PyObject* kw) {{
             continue
         slots['Py_nb_'+slot] = slot
         mixed = ''
-        if scalar and hidden_friend(methods[op].source):
+        if accepts_number(op):
             mixed = f"""
-        if ({check.format('b')}) return B::make(Py_TYPE(a), B::get(a) {symbol} ::{name}(detail::from<{scalar}>(b)));
-        if ({check.format('a')}) return B::make(Py_TYPE(b), ::{name}(detail::from<{scalar}>(a)) {symbol} B::get(b));"""
+        if ({check.format('b')}) return B::make(Py_TYPE(a), B::get(a) {symbol} {number('b')});
+        if ({check.format('a')}) return B::make(Py_TYPE(b), {number('a')} {symbol} B::get(b));"""
         code.append(f"""static PyObject* {slot}(PyObject* a, PyObject* b) {{
     try {{
         if (Py_TYPE(a) == Py_TYPE(b)) return B::make(Py_TYPE(a), B::get(a) {symbol} B::get(b));{mixed}
@@ -1290,7 +1422,7 @@ static PyObject* create(PyTypeObject* type, PyObject* tuple, PyObject* kw) {{
         code.append("""            Py_RETURN_NOTIMPLEMENTED;
         };
         if (Py_TYPE(a) == Py_TYPE(b)) return compare_to(B::get(b));""")
-        mixed = {k[2:-2].upper() for k in comparisons if hidden_friend(methods[k].source)}
+        mixed = {k[2:-2].upper() for k in comparisons if accepts_number(k)}
         if 'EQ' in mixed and '__ne__' not in methods:
             mixed.add('NE')
         if 'LT' in mixed and '__gt__' not in methods:
@@ -1298,7 +1430,7 @@ static PyObject* create(PyTypeObject* type, PyObject* tuple, PyObject* kw) {{
         if scalar and mixed:
             condition = ' || '.join('op == Py_'+key for key in sorted(mixed))
             code.append(f"""        if (({condition}) && {check.format('b')}) {{
-            auto rhs = ::{name}(detail::from<{scalar}>(b));
+            auto rhs = {number('b')};
             return compare_to(rhs);
         }}""")
         code.append('        Py_RETURN_NOTIMPLEMENTED;\n    } catch (...) { return detail::translate(); }\n}')

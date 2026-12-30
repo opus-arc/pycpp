@@ -147,6 +147,8 @@ def generate(pkg):
             overloads.setdefault(c.spelling,[]).append(c)
         else:
             fail(c.location, f'unsupported declaration {c.displayname!r} ({c.kind.name})')
+    for record in native.SCOPED.values():
+        classes.append(native.render(record, names, refs, members, friends))
     # Inline friends are free functions but Clang lists them inside the
     # defining class. Avoid duplicating an explicit namespace declaration.
     for c in friends.values():

@@ -12,6 +12,7 @@
 
 namespace pycpp_detail {
 struct PythonError {};
+template<class T> struct CallbackLifetime {};
 
 struct Owned {
     PyObject* p;

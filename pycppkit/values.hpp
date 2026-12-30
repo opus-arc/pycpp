@@ -1,5 +1,6 @@
 // Conversion of exported values uses the current extension's private type slots.
 // A reentrant Python conversion may enter another module on the same thread.
+#include <memory>
 namespace pycpp_detail {
 struct ValueScope {
     static inline thread_local PyObject** slots = nullptr;
@@ -15,19 +16,46 @@ struct ValueScope {
     }
 };
 
-template<class T, size_t Index> struct RecordValue {
+// A handle may contain a pointer into a stack-owned workspace. Only copies
+// from the current synchronous callback may enter C++ again. A retained
+// Python object keeps its identity token alive, never the borrowed workspace.
+template<class T> struct HandleScope {
+    static inline thread_local std::shared_ptr<char> active;
+    std::shared_ptr<char> previous = active;
+    HandleScope() { active = std::make_shared<char>(); }
+    ~HandleScope() { active = std::move(previous); }
+};
+template<class T> struct ScopedHandle {
+    static_assert(std::is_trivially_copyable_v<T>, "callback handles must be trivially copyable");
+    T value;
+    std::shared_ptr<char> token;
+    explicit ScopedHandle(const T& v) : value(v), token(HandleScope<T>::active) {}
+};
+template<class T> struct HandleBox : Box<ScopedHandle<T>> {
+    static T& get(PyObject* obj) {
+        auto& handle = Box<ScopedHandle<T>>::get(obj);
+        if (!handle.token || handle.token != HandleScope<T>::active) {
+            PyErr_SetString(PyExc_ReferenceError, "value belongs to a different or expired callback");
+            throw PythonError{};
+        }
+        return handle.value;
+    }
+};
+
+template<class T, size_t Index, class Storage = Box<T>> struct RecordValue {
     static T read(PyObject* obj) {
         if (reinterpret_cast<PyObject*>(Py_TYPE(obj)) != ValueScope::type(Index))
             type_error("expected an instance of the declared value type");
-        return Box<T>::get(obj);
+        return Storage::get(obj);
     }
     static PyObject* write(T&& value) {
-        return Box<T>::make(reinterpret_cast<PyTypeObject*>(ValueScope::type(Index)), std::move_if_noexcept(value));
+        return Storage::make(reinterpret_cast<PyTypeObject*>(ValueScope::type(Index)), std::move_if_noexcept(value));
     }
     static PyObject* write(const T& value) {
-        return Box<T>::make(reinterpret_cast<PyTypeObject*>(ValueScope::type(Index)), value);
+        return Storage::make(reinterpret_cast<PyTypeObject*>(ValueScope::type(Index)), value);
     }
 };
+template<class T, size_t Index> using HandleValue = RecordValue<T, Index, HandleBox<T>>;
 
 template<class T, size_t Index> struct EnumValue {
     using Int = std::underlying_type_t<T>;
